@@ -23,6 +23,7 @@ import type {
   NotulisKitData,
 } from "../types/meeting";
 import { SUPPORTED_LANGUAGES } from "../types/meeting";
+import { safeParseJsonResponse } from "../lib/safeFetchJson";
 
 interface TranslatedMinutesResult {
   targetLanguage: string;
@@ -236,7 +237,10 @@ export function NotulisStudioPanel({
           language: meeting.language === "en" ? "en" : "id",
         }),
       });
-      const data = (await resp.json()) as NotulisKitData & { error?: string };
+      const data = await safeParseJsonResponse<NotulisKitData & { error?: string }>(
+        resp,
+        "Gagal membuat paket notula resmi AI."
+      );
       if (!resp.ok) {
         throw new Error(data.error || "Gagal membuat paket notula resmi AI.");
       }
@@ -267,9 +271,9 @@ export function NotulisStudioPanel({
           targetLanguage: targetLang,
         }),
       });
-      const data = (await resp.json()) as TranslatedMinutesResult & {
-        error?: string;
-      };
+      const data = await safeParseJsonResponse<
+        TranslatedMinutesResult & { error?: string }
+      >(resp, "Gagal menerjemahkan notulensi.");
       if (!resp.ok) {
         throw new Error(data.error || "Gagal menerjemahkan notulensi.");
       }

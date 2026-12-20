@@ -27,6 +27,7 @@ import {
 import type { ConfirmDialogRequest, MeetingActionItem, MeetingNoteRecord } from "../types/meeting";
 import { SUPPORTED_LANGUAGES } from "../types/meeting";
 import { exportMeetingToPdf, exportMeetingsToCsv } from "../lib/exporters";
+import { extractBaseMimeType, safeParseJsonResponse } from "../lib/safeFetchJson";
 import { VoiceRecorderBar } from "./VoiceRecorderBar";
 import { MeetingCopilotPanel } from "./MeetingCopilotPanel";
 import { NotulisStudioPanel } from "./NotulisStudioPanel";
@@ -445,7 +446,10 @@ export function MeetingDocumentView({
           language: current.language,
         }),
       });
-      const data = (await resp.json()) as { refinedTranscript?: string; error?: string };
+      const data = await safeParseJsonResponse<{ refinedTranscript?: string; error?: string }>(
+        resp,
+        "Gagal merapikan transkrip dengan AI."
+      );
       if (!resp.ok || !data.refinedTranscript) {
         throw new Error(data.error || "Gagal merapikan transkrip dengan AI.");
       }
@@ -496,46 +500,71 @@ export function MeetingDocumentView({
   const handleAutoSummarizeAfterStop = async (audioPayload: CapturedAudioPayload | null) => {
     let workingMeeting = latestMeetingRef.current;
     let workingTranscript = workingMeeting.content.transcript.trim();
+    let transcribeErrorMsg: string | null = null;
 
     try {
       // Step 1: If live transcript is sparse but full audio exists, transcribe entire audio first
       if (workingTranscript.length < 15 && audioPayload?.base64) {
         setAutoPipelineStage("refining");
         setAutoPipelineMessage("Mengubah rekaman suara percakapan menjadi teks...");
-        const trResp = await fetch("/api/transcribe-audio", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            audioBase64: audioPayload.base64,
-            mimeType: audioPayload.mimeType,
-            language: workingMeeting.language,
-          }),
-        });
-        const trData = (await trResp.json()) as { transcript?: string; error?: string };
-        if (trResp.ok && trData.transcript?.trim()) {
-          workingTranscript = trData.transcript.trim();
-          workingMeeting = {
-            ...latestMeetingRef.current,
-            updatedAtIso: new Date().toISOString(),
-            content: {
-              ...latestMeetingRef.current.content,
-              transcript: workingTranscript,
-            },
-          };
-          onUpdateMeeting(workingMeeting);
+        try {
+          const trResp = await fetch("/api/transcribe-audio", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              audioBase64: audioPayload.base64,
+              mimeType: extractBaseMimeType(audioPayload.mimeType),
+              language: workingMeeting.language,
+            }),
+          });
+          const trData = await safeParseJsonResponse<{ transcript?: string; error?: string }>(
+            trResp,
+            "Gagal mengubah rekaman audio menjadi teks."
+          );
+          if (!trResp.ok) {
+            transcribeErrorMsg = trData.error || "Gagal mengubah rekaman audio menjadi teks.";
+          } else if (trData.transcript?.trim()) {
+            workingTranscript = trData.transcript.trim();
+            workingMeeting = {
+              ...latestMeetingRef.current,
+              updatedAtIso: new Date().toISOString(),
+              content: {
+                ...latestMeetingRef.current.content,
+                transcript: workingTranscript,
+              },
+            };
+            onUpdateMeeting(workingMeeting);
+          }
+        } catch (trErr) {
+          transcribeErrorMsg =
+            trErr instanceof Error
+              ? trErr.message
+              : "Gagal memproses transkripsi rekaman audio.";
         }
       }
 
+      // Re-check latest transcript in case a final live chunk landed right as we finished Step 1
       if (workingTranscript.length < 15) {
-        setAutoPipelineStage("idle");
-        setAutoPipelineMessage(null);
+        workingMeeting = latestMeetingRef.current;
+        workingTranscript = workingMeeting.content.transcript.trim();
+      }
+
+      if (workingTranscript.length < 15) {
+        if (transcribeErrorMsg) {
+          setAutoPipelineStage("error");
+          setAutoPipelineMessage(transcribeErrorMsg);
+        } else {
+          setAutoPipelineStage("idle");
+          setAutoPipelineMessage(null);
+        }
         return;
       }
 
-      // Step 2: Refine & separate speaker turns automatically
+      // Step 2: Refine & separate speaker turns automatically (non-blocking if AI refine fails)
       setAutoPipelineStage("refining");
       setAutoPipelineMessage("Merapikan dialog & memisahkan pembicara secara otomatis...");
       setIsRefiningTranscript(true);
+      let refineSkipped = false;
       try {
         const refResp = await fetch("/api/refine-transcript", {
           method: "POST",
@@ -545,7 +574,10 @@ export function MeetingDocumentView({
             language: workingMeeting.language,
           }),
         });
-        const refData = (await refResp.json()) as { refinedTranscript?: string };
+        const refData = await safeParseJsonResponse<{ refinedTranscript?: string; error?: string }>(
+          refResp,
+          "Gagal merapikan dialog pembicara."
+        );
         if (refResp.ok && refData.refinedTranscript?.trim()) {
           workingTranscript = refData.refinedTranscript.trim();
           workingMeeting = {
@@ -558,7 +590,11 @@ export function MeetingDocumentView({
           };
           onUpdateMeeting(workingMeeting);
           setTranscriptViewMode("dialog");
+        } else {
+          refineSkipped = true;
         }
+      } catch {
+        refineSkipped = true;
       } finally {
         setIsRefiningTranscript(false);
       }
@@ -570,7 +606,9 @@ export function MeetingDocumentView({
 
       setAutoPipelineStage("done");
       setAutoPipelineMessage(
-        "Percakapan selesai dipisah per pembicara dan diringkas otomatis!"
+        refineSkipped
+          ? "Ringkasan otomatis selesai dibuat (pemisahan pembicara dilewati sementara)."
+          : "Percakapan selesai dipisah per pembicara dan diringkas otomatis!"
       );
       setDocTab("minutes");
     } catch (err) {
@@ -601,11 +639,11 @@ export function MeetingDocumentView({
           language: meeting.language,
         }),
       });
-      const data = (await resp.json()) as {
+      const data = await safeParseJsonResponse<{
         audioBase64?: string;
         mimeType?: string;
         error?: string;
-      };
+      }>(resp, "Gagal membuat audio briefing AI.");
       if (!resp.ok || !data.audioBase64) {
         throw new Error(data.error || "Gagal membuat audio briefing AI.");
       }

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Bot, Send, Sparkles, User } from "lucide-react";
 import type { MeetingNoteRecord } from "../types/meeting";
+import { safeParseJsonResponse } from "../lib/safeFetchJson";
 
 interface ChatMessage {
   id: string;
@@ -60,7 +61,10 @@ export function MeetingCopilotPanel({ meeting }: MeetingCopilotPanelProps) {
         }),
       });
 
-      const data = (await resp.json()) as { answer?: string; error?: string };
+      const data = await safeParseJsonResponse<{ answer?: string; error?: string }>(
+        resp,
+        "Gagal mendapatkan jawaban dari Notulis AI Copilot."
+      );
       if (!resp.ok || !data.answer) {
         throw new Error(data.error || "Gagal mendapatkan jawaban dari Notulis AI Copilot.");
       }

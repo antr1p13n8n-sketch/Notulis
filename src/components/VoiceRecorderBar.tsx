@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { SUPPORTED_LANGUAGES } from "../types/meeting";
 import { releaseScreenWakeLock, requestScreenWakeLock } from "../lib/backgroundRunner";
+import { extractBaseMimeType, safeParseJsonResponse } from "../lib/safeFetchJson";
 import type { CapturedAudioPayload } from "./RecordingAnalysisPanel";
 
 interface VoiceRecorderBarProps {
@@ -348,7 +349,7 @@ export function VoiceRecorderBar({
         }),
       });
       if (!resp.ok) return;
-      const data = (await resp.json()) as LiveMiniSummary;
+      const data = await safeParseJsonResponse<LiveMiniSummary>(resp, "Gagal memperbarui ringkasan singkat.");
       if (isMountedRef.current && data.headline) {
         setLiveMiniSummary(data);
       }
@@ -384,10 +385,14 @@ export function VoiceRecorderBar({
     });
   }, [meetingId]);
 
-  const flushAdaptiveWavChunk = async (forceFlush = false) => {
-    if (adaptiveFlushInFlightRef.current) return;
+  const flushAdaptiveWavChunk = (forceFlush = false): Promise<void> => {
     const minSamples = forceFlush ? TARGET_SAMPLE_RATE * 0.6 : TARGET_SAMPLE_RATE * 5.2;
-    if (adaptiveSamplesCountRef.current < minSamples) return;
+    if (!forceFlush && adaptiveFlushInFlightRef.current) {
+      return adaptiveFlushPromiseRef.current ?? Promise.resolve();
+    }
+    if (adaptiveSamplesCountRef.current < minSamples) {
+      return adaptiveFlushPromiseRef.current ?? Promise.resolve();
+    }
 
     const chunks = adaptiveBufferRef.current;
     adaptiveBufferRef.current = [];
@@ -399,11 +404,16 @@ export function VoiceRecorderBar({
       if (r > maxRms) maxRms = r;
     }
     if (maxRms < 0.006) {
-      return;
+      return adaptiveFlushPromiseRef.current ?? Promise.resolve();
     }
 
+    const previousPromise = forceFlush ? adaptiveFlushPromiseRef.current : null;
     adaptiveFlushInFlightRef.current = true;
-    const p = (async () => {
+    let flushPromise: Promise<void> | null = null;
+    flushPromise = (async () => {
+      if (previousPromise) {
+        await previousPromise.catch(() => {});
+      }
       try {
         const wavBase64 = encodeFloat32ChunksToWavBase64(chunks, TARGET_SAMPLE_RATE);
         const response = await fetch("/api/transcribe-audio", {
@@ -415,7 +425,10 @@ export function VoiceRecorderBar({
             language: selectedLangRef.current,
           }),
         });
-        const data = (await response.json()) as { transcript?: string; error?: string };
+        const data = await safeParseJsonResponse<{ transcript?: string; error?: string }>(
+          response,
+          "Gagal mentranskripsi potongan audio."
+        );
         if (!response.ok) {
           if (
             data.error &&
@@ -429,15 +442,23 @@ export function VoiceRecorderBar({
         if (data.transcript?.trim() && isMountedRef.current) {
           onAppendRef.current(data.transcript.trim());
         }
-      } catch {
-        // keep recording active
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          /API_KEY|GEMINI_API_KEY|PERMISSION_DENIED/i.test(err.message) &&
+          isMountedRef.current
+        ) {
+          setStatusError(err.message);
+        }
       } finally {
-        adaptiveFlushInFlightRef.current = false;
-        adaptiveFlushPromiseRef.current = null;
+        if (adaptiveFlushPromiseRef.current === flushPromise) {
+          adaptiveFlushInFlightRef.current = false;
+          adaptiveFlushPromiseRef.current = null;
+        }
       }
     })();
-    adaptiveFlushPromiseRef.current = p;
-    await p;
+    adaptiveFlushPromiseRef.current = flushPromise;
+    return flushPromise;
   };
 
   const cleanupTimersAndWs = () => {
@@ -565,16 +586,16 @@ export function VoiceRecorderBar({
     const hadRecorder = Boolean(
       mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive"
     );
-    const pendingFlush = adaptiveFlushPromiseRef.current;
 
     stopAllCapture();
+    const pendingFlush = adaptiveFlushPromiseRef.current;
     onCleanRecordingStopRef.current?.();
 
     if (shouldAutoSummarize && !hadRecorder) {
       pendingAutoSummarizeRef.current = false;
       void (async () => {
         if (pendingFlush) await pendingFlush.catch(() => {});
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 300));
         onAutoSummarizeRef.current?.(null);
       })();
     }
@@ -858,8 +879,9 @@ export function VoiceRecorderBar({
           pendingAutoSummarizeRef.current = false;
 
           if (recordedChunksRef.current.length > 0 && isMountedRef.current) {
-            const mime = recorder.mimeType || "audio/webm";
-            const blob = new Blob(recordedChunksRef.current, { type: mime });
+            const rawMime = recorder.mimeType || "audio/webm";
+            const baseMime = extractBaseMimeType(rawMime);
+            const blob = new Blob(recordedChunksRef.current, { type: rawMime });
             setRecordedAudioUrl(URL.createObjectURL(blob));
             const reader = new FileReader();
             reader.onload = () => {
@@ -869,8 +891,12 @@ export function VoiceRecorderBar({
               const payload: CapturedAudioPayload | null = b64
                 ? {
                     base64: b64,
-                    mimeType: mime,
-                    fileName: "rekaman-percakapan.webm",
+                    mimeType: baseMime,
+                    fileName: baseMime.includes("mp4")
+                      ? "rekaman-percakapan.m4a"
+                      : baseMime.includes("ogg")
+                        ? "rekaman-percakapan.ogg"
+                        : "rekaman-percakapan.webm",
                   }
                 : null;
               if (payload) {
@@ -880,14 +906,19 @@ export function VoiceRecorderBar({
                 void (async () => {
                   const flushP = adaptiveFlushPromiseRef.current;
                   if (flushP) await flushP.catch(() => {});
-                  await new Promise((r) => setTimeout(r, 250));
+                  await new Promise((r) => setTimeout(r, 300));
                   onAutoSummarizeRef.current?.(payload);
                 })();
               }
             };
             reader.readAsDataURL(blob);
           } else if (triggerAuto) {
-            onAutoSummarizeRef.current?.(null);
+            void (async () => {
+              const flushP = adaptiveFlushPromiseRef.current;
+              if (flushP) await flushP.catch(() => {});
+              await new Promise((r) => setTimeout(r, 300));
+              onAutoSummarizeRef.current?.(null);
+            })();
           }
         };
         recorder.start(1000);
@@ -1001,7 +1032,7 @@ export function VoiceRecorderBar({
         reader.readAsDataURL(file);
       });
 
-      const mimeType = file.type || "audio/mp3";
+      const mimeType = extractBaseMimeType(file.type || "audio/mp3");
       onAudioCapturedRef.current?.({
         base64,
         mimeType,
@@ -1018,7 +1049,10 @@ export function VoiceRecorderBar({
         }),
       });
 
-      const data = (await response.json()) as { transcript?: string; error?: string };
+      const data = await safeParseJsonResponse<{ transcript?: string; error?: string }>(
+        response,
+        "Gagal mentranskripsi file audio."
+      );
       if (!response.ok) {
         throw new Error(data.error || "Gagal mentranskripsi file audio.");
       }

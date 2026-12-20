@@ -21,6 +21,7 @@ import type {
   MeetingNoteRecord,
 } from "../types/meeting";
 import { Meeting3DGraph } from "./Meeting3DGraph";
+import { safeParseJsonResponse } from "../lib/safeFetchJson";
 
 interface MeetingIntelligence3DPanelProps {
   meeting: MeetingNoteRecord;
@@ -268,10 +269,10 @@ export function MeetingIntelligence3DPanel({
           language: meeting.language,
         }),
       });
-      const data = (await resp.json()) as {
+      const data = await safeParseJsonResponse<{
         decisionGraph?: MeetingDecisionGraph;
         error?: string;
-      };
+      }>(resp, "Gagal memindai peta keputusan 3D.");
       if (!resp.ok || !data.decisionGraph) {
         throw new Error(data.error || "Gagal memindai peta keputusan 3D.");
       }

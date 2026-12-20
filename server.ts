@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
 import { GoogleGenAI, Modality, type LiveServerMessage } from "@google/genai";
-import { createApiApp, createGeminiClient } from "./server/createApiApp";
+import { createApiApp, createLiveGeminiClient } from "./server/createApiApp";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -134,13 +134,13 @@ async function startServer() {
     });
 
     const connectLive = async (useAutoLangFallback = false) => {
-      const ai = createGeminiClient();
+      const liveAi = createLiveGeminiClient();
       const transcriptionConfig =
         !useAutoLangFallback && languageCodes?.length
           ? { languageCodes }
           : {};
 
-      return ai.live.connect({
+      return liveAi.live.connect({
         model: "gemini-3.5-transcribe-live",
         config: {
           responseModalities: [Modality.TEXT],

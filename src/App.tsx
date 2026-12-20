@@ -54,6 +54,7 @@ import {
   importKeyFromJwkString,
   verifyPassphraseWithHash,
 } from "./lib/crypto";
+import { extractBaseMimeType, safeParseJsonResponse } from "./lib/safeFetchJson";
 import {
   backupEncryptedVaultToDrive,
   createCalendarFollowUpEvent,
@@ -1404,12 +1405,12 @@ export default function App() {
           if (!resp.ok) {
             continue;
           }
-          const payload = (await resp.json()) as {
+          const payload = await safeParseJsonResponse<{
             kind?: "summarize" | "analyze";
             status: "running" | "done" | "error";
             result?: AiSummaryResponsePayload & AiAnalyzeResponsePayload;
             error?: string;
-          };
+          }>(resp, "Gagal membaca status tugas latar belakang.");
           const jobKind = payload.kind ?? job.kind ?? "summarize";
           if (payload.status === "done" && payload.result) {
             if (jobKind === "analyze") {
@@ -1477,16 +1478,16 @@ export default function App() {
           durationSeconds: meeting.durationSeconds,
           language: meeting.language,
           audioBase64: audio?.base64,
-          mimeType: audio?.mimeType,
+          mimeType: audio?.mimeType ? extractBaseMimeType(audio.mimeType) : undefined,
         }),
       });
 
-      const enqueueData = (await enqueueResp.json()) as {
+      const enqueueData = await safeParseJsonResponse<{
         jobId?: string;
         status?: "running" | "done" | "error";
         result?: AiAnalyzeResponsePayload;
         error?: string;
-      };
+      }>(enqueueResp, "Gagal memulai evaluasi rekaman AI.");
       if (!enqueueResp.ok || !enqueueData.jobId) {
         throw new Error(enqueueData.error || "Gagal memulai evaluasi rekaman AI.");
       }
@@ -1515,11 +1516,11 @@ export default function App() {
         if (!statusResp.ok) {
           throw new Error("Status pekerjaan evaluasi rekaman tidak ditemukan.");
         }
-        const jobStatus = (await statusResp.json()) as {
+        const jobStatus = await safeParseJsonResponse<{
           status: "running" | "done" | "error";
           result?: AiAnalyzeResponsePayload;
           error?: string;
-        };
+        }>(statusResp, "Gagal membaca status evaluasi rekaman AI.");
 
         if (jobStatus.status === "done" && jobStatus.result) {
           await applyAiAnalysisToMeeting(meeting.id, jobStatus.result);
@@ -1563,12 +1564,12 @@ export default function App() {
         }),
       });
 
-      const enqueueData = (await enqueueResp.json()) as {
+      const enqueueData = await safeParseJsonResponse<{
         jobId?: string;
         status?: "running" | "done" | "error";
         result?: AiSummaryResponsePayload;
         error?: string;
-      };
+      }>(enqueueResp, "Gagal memulai ringkasan AI.");
       if (!enqueueResp.ok || !enqueueData.jobId) {
         throw new Error(enqueueData.error || "Gagal memulai ringkasan AI.");
       }
@@ -1598,11 +1599,11 @@ export default function App() {
         if (!statusResp.ok) {
           throw new Error("Status pekerjaan ringkasan AI tidak ditemukan.");
         }
-        const jobStatus = (await statusResp.json()) as {
+        const jobStatus = await safeParseJsonResponse<{
           status: "running" | "done" | "error";
           result?: AiSummaryResponsePayload;
           error?: string;
-        };
+        }>(statusResp, "Gagal membaca status ringkasan AI.");
 
         if (jobStatus.status === "done" && jobStatus.result) {
           await applyAiSummaryToMeeting(meeting.id, jobStatus.result);

@@ -5,22 +5,132 @@ export interface CreateApiAppOptions {
   serverless?: boolean;
 }
 
-function createGeminiClient(): GoogleGenAI {
+let cachedAi: GoogleGenAI | null = null;
+let cachedAudioAi: GoogleGenAI | null = null;
+let cachedLiveAi: GoogleGenAI | null = null;
+
+function requireGeminiApiKey(): string {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY tidak ditemukan di konfigurasi server.");
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-    },
-  });
+  return apiKey;
 }
 
-export { createGeminiClient };
+function createGeminiClient(): GoogleGenAI {
+  if (!cachedAi) {
+    cachedAi = new GoogleGenAI({
+      apiKey: requireGeminiApiKey(),
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+  }
+  return cachedAi;
+}
+
+// Audio transcription (gemini-3.5-transcribe) & TTS (gemini-3.8-flash-lite-tts) require v1beta on SDK >= 3.0.0.
+function createAudioGeminiClient(): GoogleGenAI {
+  if (!cachedAudioAi) {
+    cachedAudioAi = new GoogleGenAI({
+      apiKey: requireGeminiApiKey(),
+      apiVersion: "v1beta",
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+  }
+  return cachedAudioAi;
+}
+
+// Live API (BidiGenerateContent) requires v1beta on SDK >= 3.0.0.
+function createLiveGeminiClient(): GoogleGenAI {
+  if (!cachedLiveAi) {
+    cachedLiveAi = new GoogleGenAI({
+      apiKey: requireGeminiApiKey(),
+      apiVersion: "v1beta",
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
+    });
+  }
+  return cachedLiveAi;
+}
+
+function normalizeAudioMimeType(mimeType?: string): string {
+  const base = (mimeType || "audio/webm").split(";")[0].trim().toLowerCase();
+  if (base === "audio/x-wav" || base === "audio/wave") return "audio/wav";
+  if (base === "audio/x-m4a") return "audio/m4a";
+  if (base === "audio/mpeg") return "audio/mp3";
+  if (!base.startsWith("audio/") && !base.startsWith("video/")) return "audio/webm";
+  return base;
+}
+
+function safeParseAiJson<T = Record<string, unknown>>(rawText?: string | null): T {
+  const trimmed = (rawText ?? "").trim();
+  if (!trimmed) {
+    return {} as T;
+  }
+
+  // Direct parse first (fast path)
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    // Strip markdown code fences (```json ... ```)
+    const unfenced = trimmed
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+    try {
+      return JSON.parse(unfenced) as T;
+    } catch {
+      // Extract outermost JSON object or array if model added leading/trailing prose
+      const firstBrace = unfenced.indexOf("{");
+      const lastBrace = unfenced.lastIndexOf("}");
+      if (firstBrace >= 0 && lastBrace > firstBrace) {
+        try {
+          return JSON.parse(unfenced.slice(firstBrace, lastBrace + 1)) as T;
+        } catch {
+          // fall through
+        }
+      }
+      const firstBracket = unfenced.indexOf("[");
+      const lastBracket = unfenced.lastIndexOf("]");
+      if (firstBracket >= 0 && lastBracket > firstBracket) {
+        try {
+          return JSON.parse(unfenced.slice(firstBracket, lastBracket + 1)) as T;
+        } catch {
+          // fall through
+        }
+      }
+      throw new Error(
+        "Format respons AI tidak terbaca sebagai JSON yang valid. Silakan coba ulangi prosesnya."
+      );
+    }
+  }
+}
+
+function formatGeminiError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err || "");
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as { error?: { message?: string; status?: string } };
+    if (parsed?.error?.message) {
+      return parsed.error.message;
+    }
+  } catch {
+    // raw text
+  }
+  return raw;
+}
+
+export { createGeminiClient, createAudioGeminiClient, createLiveGeminiClient };
 
 export function createApiApp(options: CreateApiAppOptions = {}): Express {
   const isServerless = Boolean(options.serverless);
@@ -50,32 +160,34 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
         return;
       }
 
-      const ai = createGeminiClient();
+      const audioAi = createAudioGeminiClient();
+      const cleanMime = normalizeAudioMimeType(mimeType);
       const langInstruction =
         language && language !== "auto"
           ? `Transkripsikan rekaman suara rapat ini secara akurat dalam bahasa dengan kode "${language}". Sertakan tanda baca yang rapi dan pemisahan paragraf alami jika ada jeda pembicara. Hanya kembalikan teks transkripsi tanpa komentar pembuka.`
           : "Deteksi bahasa yang digunakan secara otomatis (mendukung multi-bahasa termasuk Bahasa Indonesia, Inggris, dan bahasa global lainnya) lalu transkripsikan rekaman suara rapat ini secara akurat dengan tanda baca yang rapi. Hanya kembalikan teks transkripsi tanpa komentar pembuka.";
 
-      const response = await ai.models.generateContent({
+      const interaction = await audioAi.interactions.create({
         model: "gemini-3.5-transcribe",
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: audioBase64,
-              },
-            },
-            { text: langInstruction },
-          ],
-        },
+        input: [
+          {
+            type: "audio",
+            data: audioBase64,
+            mime_type: cleanMime,
+          },
+          {
+            type: "text",
+            text: langInstruction,
+          },
+        ],
+        store: false,
       });
 
       res.json({
-        transcript: (response.text ?? "").trim(),
+        transcript: (interaction.output_text ?? "").trim(),
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Gagal mentranskripsi audio.";
+      const message = formatGeminiError(err, "Gagal mentranskripsi audio.");
       console.error("[/api/transcribe-audio] Error:", message);
       res.status(500).json({ error: message });
     }
@@ -134,7 +246,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
       },
     });
 
-    return JSON.parse((response.text ?? "{}").trim());
+    return safeParseAiJson(response.text);
   }
 
   // Automatic AI Meeting Summarization using gemini-4-hydrogen
@@ -299,45 +411,45 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
           ? "Clear, warm, concise executive briefing voice"
           : "Jelas, hangat, dan profesional dalam Bahasa Indonesia seperti penyaji ringkasan eksekutif";
 
-      const ai = createGeminiClient();
-      const response = await ai.models.generateContent({
+      const audioAi = createAudioGeminiClient();
+      const voiceLang = language === "en" ? "en-US" : "id-ID";
+      const interaction = await audioAi.interactions.create({
         model: "gemini-3.8-flash-lite-tts",
-        contents: [
+        input: [
           {
-            role: "user",
-            parts: [
+            type: "text",
+            text: speechScript,
+            annotations: [
               {
-                text: speechScript,
-                speechMetadata: {
-                  style: styleHint,
-                },
+                type: "speech_metadata",
+                style: styleHint,
               },
             ],
           },
         ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: "Kore" },
+        response_format: { type: "audio" },
+        generation_config: {
+          speech_config: [
+            {
+              language: voiceLang,
+              voice: "Kore",
             },
-          },
+          ],
         },
+        store: false,
       });
 
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-
+      const base64Audio = interaction.output_audio?.data;
       if (!base64Audio) {
         throw new Error("Model suara AI tidak mengembalikan audio.");
       }
 
       res.json({
         audioBase64: base64Audio,
-        mimeType: "audio/wav",
+        mimeType: interaction.output_audio?.mime_type || "audio/wav",
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Gagal membuat briefing suara AI.";
+      const message = formatGeminiError(err, "Gagal membuat briefing suara AI.");
       console.error("[/api/tts-briefing] Error:", message);
       res.status(500).json({ error: message });
     }
@@ -460,8 +572,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
         },
       });
 
-      const rawText = (interaction.output_text ?? "{}").trim();
-      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const parsed = safeParseAiJson<Record<string, unknown>>(interaction.output_text);
       res.json({
         generatedAtIso: new Date().toISOString(),
         emailSubject: String(parsed.emailSubject || ""),
@@ -566,8 +677,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
         },
       });
 
-      const rawText = (interaction.output_text ?? "{}").trim();
-      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const parsed = safeParseAiJson<Record<string, unknown>>(interaction.output_text);
       res.json({
         targetLanguage: targetCode,
         targetLanguageName: targetName,
@@ -728,8 +838,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
         },
       });
 
-      const rawText = (interaction.output_text ?? "{}").trim();
-      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const parsed = safeParseAiJson<Record<string, unknown>>(interaction.output_text);
       const validTypes = new Set(["topic", "decision", "action", "risk", "speaker"]);
       const validPriorities = new Set(["Tinggi", "Sedang", "Rendah"]);
       const validUrgency = new Set(["Rendah", "Sedang", "Tinggi", "Kritis"]);
@@ -849,8 +958,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
         },
       });
 
-      const rawText = (interaction.output_text ?? "{}").trim();
-      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const parsed = safeParseAiJson<Record<string, unknown>>(interaction.output_text);
       res.json({
         generatedAtIso: new Date().toISOString(),
         headline: String(parsed.headline || ""),
@@ -893,24 +1001,26 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
     let workingTranscript = (params.transcript ?? "").trim();
     const hasAudio = Boolean(params.audioBase64 && params.mimeType);
 
+    const cleanMime = normalizeAudioMimeType(params.mimeType);
+
     if (hasAudio && workingTranscript.length < 20) {
-      const transcribeResp = await ai.models.generateContent({
+      const audioAi = createAudioGeminiClient();
+      const transcribeInteraction = await audioAi.interactions.create({
         model: "gemini-3.5-transcribe",
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: params.mimeType as string,
-                data: params.audioBase64 as string,
-              },
-            },
-            {
-              text: "Transkripsikan rekaman rapat ini secara akurat dalam bahasa aslinya dengan tanda baca yang rapi dan pemisahan pembicara bila terdengar.",
-            },
-          ],
-        },
+        input: [
+          {
+            type: "audio",
+            data: params.audioBase64 as string,
+            mime_type: cleanMime,
+          },
+          {
+            type: "text",
+            text: "Transkripsikan rekaman rapat ini secara akurat dalam bahasa aslinya dengan tanda baca yang rapi dan pemisahan pembicara bila terdengar.",
+          },
+        ],
+        store: false,
       });
-      const transcribed = (transcribeResp.text ?? "").trim();
+      const transcribed = (transcribeInteraction.output_text ?? "").trim();
       if (transcribed) {
         workingTranscript = transcribed;
       }
@@ -990,7 +1100,7 @@ Tugas Anda:
             parts: [
               {
                 inlineData: {
-                  mimeType: params.mimeType as string,
+                  mimeType: cleanMime,
                   data: params.audioBase64 as string,
                 },
               },
@@ -1018,7 +1128,7 @@ Tugas Anda:
       });
     }
 
-    const parsed = JSON.parse((response.text ?? "{}").trim()) as Record<string, unknown>;
+    const parsed = safeParseAiJson<Record<string, unknown>>(response.text);
     const clampScore = (val: unknown) => {
       const n = Number(val);
       if (Number.isNaN(n)) return 70;
@@ -1224,6 +1334,44 @@ Tugas Anda:
     }
     res.json(job);
   });
+
+  // Ensure body-parser & unexpected API errors always return JSON (never HTML)
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (!req.path.startsWith("/api/")) {
+        next(err);
+        return;
+      }
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      const obj = err as { type?: string; status?: number; message?: string };
+      if (obj?.type === "entity.too.large" || obj?.status === 413) {
+        res.status(413).json({
+          error:
+            "Ukuran data audio terlalu besar untuk dikirim sekaligus. Rekam dalam bagian yang lebih pendek atau gunakan file audio lebih kecil.",
+        });
+        return;
+      }
+      if (err instanceof SyntaxError && "body" in (err as object)) {
+        res.status(400).json({
+          error: "Format data permintaan JSON tidak valid.",
+        });
+        return;
+      }
+      const message = formatGeminiError(err, "Terjadi kesalahan internal pada server API.");
+      console.error("[API Error Middleware]", req.path, message);
+      res.status(obj?.status && obj.status >= 400 && obj.status < 600 ? obj.status : 500).json({
+        error: message,
+      });
+    }
+  );
 
   return app;
 }
