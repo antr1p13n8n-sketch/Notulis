@@ -1,13 +1,30 @@
-import { useEffect, useRef, useState } from "react";
-import { Globe, Mic, Pause, Play, Radio, Square, Upload, Volume2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Globe,
+  Headphones,
+  Loader2,
+  Mic,
+  Pause,
+  Play,
+  Radio,
+  RefreshCw,
+  Sparkles,
+  Square,
+  Upload,
+  Volume2,
+} from "lucide-react";
 import { SUPPORTED_LANGUAGES } from "../types/meeting";
 import { releaseScreenWakeLock, requestScreenWakeLock } from "../lib/backgroundRunner";
 import type { CapturedAudioPayload } from "./RecordingAnalysisPanel";
 
 interface VoiceRecorderBarProps {
   meetingId?: string;
+  meetingTitle?: string;
+  transcriptText?: string;
   selectedLanguage: string;
   recoveredAudioUrl?: string | null;
+  autoPipelineStage?: "idle" | "refining" | "summarizing" | "done" | "error";
+  autoPipelineMessage?: string | null;
   onLanguageChange: (lang: string) => void;
   onAppendTranscript: (text: string) => void;
   onDurationTick: (addedSeconds: number) => void;
@@ -15,11 +32,20 @@ interface VoiceRecorderBarProps {
   onRecordingStateChange?: (state: { isRecording: boolean; interimText: string }) => void;
   onAutoSaveAudioChunk?: (chunk: Blob, mimeType: string) => void;
   onCleanRecordingStop?: () => void;
-  onQuickSummarizePrompt?: () => void;
+  onAutoSummarizeAfterStop?: (audio: CapturedAudioPayload | null) => void;
 }
 
 type CaptureEngineMode = "idle" | "connecting" | "live" | "adaptive";
+type AudioSourceMode = "mic" | "dual";
 
+interface LiveMiniSummary {
+  generatedAtIso: string;
+  headline: string;
+  bullets: string[];
+  openQuestion: string;
+}
+
+const AUTO_SUMMARIZE_PREF_KEY = "notulis_auto_summarize_on_stop_v1";
 const TARGET_SAMPLE_RATE = 16000;
 
 const WORKLET_PROCESSOR_CODE = `
@@ -167,8 +193,12 @@ const SPECTRUM_BAR_COLORS = [
 
 export function VoiceRecorderBar({
   meetingId,
+  meetingTitle,
+  transcriptText = "",
   selectedLanguage,
   recoveredAudioUrl,
+  autoPipelineStage = "idle",
+  autoPipelineMessage = null,
   onLanguageChange,
   onAppendTranscript,
   onDurationTick,
@@ -176,11 +206,21 @@ export function VoiceRecorderBar({
   onRecordingStateChange,
   onAutoSaveAudioChunk,
   onCleanRecordingStop,
+  onAutoSummarizeAfterStop,
 }: VoiceRecorderBarProps) {
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
   const [engineMode, setEngineMode] = useState<CaptureEngineMode>("idle");
+  const [audioSourceMode, setAudioSourceMode] = useState<AudioSourceMode>("mic");
+  const [autoSummarizeOnStop, setAutoSummarizeOnStop] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(AUTO_SUMMARIZE_PREF_KEY);
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
   const [isUploadingAudio, setIsUploadingAudio] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [interimText, setInterimText] = useState("");
@@ -188,10 +228,14 @@ export function VoiceRecorderBar({
   const [engineNotice, setEngineNotice] = useState<string | null>(null);
   const [audioLevels, setAudioLevels] = useState<number[]>(Array(16).fill(12));
   const [recordedAudioUrl, setRecordedAudioUrl] = useState<string | null>(null);
+  const [liveMiniSummary, setLiveMiniSummary] = useState<LiveMiniSummary | null>(null);
+  const [isUpdatingMiniSummary, setIsUpdatingMiniSummary] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const isLiveReadyRef = useRef(false);
   const streamRef = useRef<MediaStream | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const displayStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
@@ -211,8 +255,19 @@ export function VoiceRecorderBar({
   const adaptiveBufferRef = useRef<Float32Array[]>([]);
   const adaptiveSamplesCountRef = useRef(0);
   const adaptiveFlushInFlightRef = useRef(false);
+  const adaptiveFlushPromiseRef = useRef<Promise<void> | null>(null);
   const selectedLangRef = useRef(selectedLanguage);
+  const transcriptRef = useRef(transcriptText);
+  const titleRef = useRef(meetingTitle);
+  const lastMiniSummaryLenRef = useRef(0);
+  const lastMiniSummaryTimeRef = useRef(0);
+  const pendingAutoSummarizeRef = useRef(false);
+  const autoSummarizeOnStopRef = useRef(autoSummarizeOnStop);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const canCaptureTabAudio =
+    typeof navigator !== "undefined" &&
+    Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === "function");
 
   const onAppendRef = useRef(onAppendTranscript);
   const onTickRef = useRef(onDurationTick);
@@ -220,6 +275,7 @@ export function VoiceRecorderBar({
   const onRecordingStateRef = useRef(onRecordingStateChange);
   const onAutoSaveAudioChunkRef = useRef(onAutoSaveAudioChunk);
   const onCleanRecordingStopRef = useRef(onCleanRecordingStop);
+  const onAutoSummarizeRef = useRef(onAutoSummarizeAfterStop);
   useEffect(() => {
     onAppendRef.current = onAppendTranscript;
   }, [onAppendTranscript]);
@@ -239,8 +295,78 @@ export function VoiceRecorderBar({
     onCleanRecordingStopRef.current = onCleanRecordingStop;
   }, [onCleanRecordingStop]);
   useEffect(() => {
+    onAutoSummarizeRef.current = onAutoSummarizeAfterStop;
+  }, [onAutoSummarizeAfterStop]);
+  useEffect(() => {
     selectedLangRef.current = selectedLanguage;
   }, [selectedLanguage]);
+  useEffect(() => {
+    transcriptRef.current = transcriptText;
+  }, [transcriptText]);
+  useEffect(() => {
+    titleRef.current = meetingTitle;
+  }, [meetingTitle]);
+  useEffect(() => {
+    autoSummarizeOnStopRef.current = autoSummarizeOnStop;
+    try {
+      localStorage.setItem(AUTO_SUMMARIZE_PREF_KEY, String(autoSummarizeOnStop));
+    } catch {
+      // ignore
+    }
+  }, [autoSummarizeOnStop]);
+
+  // Reset mini-summary when switching meetings
+  useEffect(() => {
+    setLiveMiniSummary(null);
+    lastMiniSummaryLenRef.current = 0;
+    lastMiniSummaryTimeRef.current = 0;
+  }, [meetingId]);
+
+  const refreshLiveMiniSummary = useCallback(async (force = false) => {
+    const text = (transcriptRef.current ?? "").trim();
+    if (text.length < 30) return;
+    if (
+      !force &&
+      (text.length < 80 ||
+        text.length - lastMiniSummaryLenRef.current < 60 ||
+        Date.now() - lastMiniSummaryTimeRef.current < 40_000)
+    ) {
+      return;
+    }
+
+    lastMiniSummaryLenRef.current = text.length;
+    lastMiniSummaryTimeRef.current = Date.now();
+    if (isMountedRef.current) setIsUpdatingMiniSummary(true);
+    try {
+      const resp = await fetch("/api/live-mini-summary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          transcript: text,
+          title: titleRef.current,
+          language: selectedLangRef.current,
+        }),
+      });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as LiveMiniSummary;
+      if (isMountedRef.current && data.headline) {
+        setLiveMiniSummary(data);
+      }
+    } catch {
+      // keep recording unaffected
+    } finally {
+      if (isMountedRef.current) setIsUpdatingMiniSummary(false);
+    }
+  }, []);
+
+  // Periodic live mini-summary updater while actively recording
+  useEffect(() => {
+    if (!isRecording || isPaused) return;
+    const interval = window.setInterval(() => {
+      void refreshLiveMiniSummary(false);
+    }, 15_000);
+    return () => window.clearInterval(interval);
+  }, [isRecording, isPaused, refreshLiveMiniSummary]);
 
   // Notify parent whenever active recording or interim transcript changes
   useEffect(() => {
@@ -277,36 +403,41 @@ export function VoiceRecorderBar({
     }
 
     adaptiveFlushInFlightRef.current = true;
-    try {
-      const wavBase64 = encodeFloat32ChunksToWavBase64(chunks, TARGET_SAMPLE_RATE);
-      const response = await fetch("/api/transcribe-audio", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          audioBase64: wavBase64,
-          mimeType: "audio/wav",
-          language: selectedLangRef.current,
-        }),
-      });
-      const data = (await response.json()) as { transcript?: string; error?: string };
-      if (!response.ok) {
-        if (
-          data.error &&
-          /API_KEY|GEMINI_API_KEY|PERMISSION_DENIED/i.test(data.error) &&
-          isMountedRef.current
-        ) {
-          setStatusError(data.error);
+    const p = (async () => {
+      try {
+        const wavBase64 = encodeFloat32ChunksToWavBase64(chunks, TARGET_SAMPLE_RATE);
+        const response = await fetch("/api/transcribe-audio", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            audioBase64: wavBase64,
+            mimeType: "audio/wav",
+            language: selectedLangRef.current,
+          }),
+        });
+        const data = (await response.json()) as { transcript?: string; error?: string };
+        if (!response.ok) {
+          if (
+            data.error &&
+            /API_KEY|GEMINI_API_KEY|PERMISSION_DENIED/i.test(data.error) &&
+            isMountedRef.current
+          ) {
+            setStatusError(data.error);
+          }
+          return;
         }
-        return;
+        if (data.transcript?.trim() && isMountedRef.current) {
+          onAppendRef.current(data.transcript.trim());
+        }
+      } catch {
+        // keep recording active
+      } finally {
+        adaptiveFlushInFlightRef.current = false;
+        adaptiveFlushPromiseRef.current = null;
       }
-      if (data.transcript?.trim() && isMountedRef.current) {
-        onAppendRef.current(data.transcript.trim());
-      }
-    } catch {
-      // keep recording active
-    } finally {
-      adaptiveFlushInFlightRef.current = false;
-    }
+    })();
+    adaptiveFlushPromiseRef.current = p;
+    await p;
   };
 
   const cleanupTimersAndWs = () => {
@@ -393,6 +524,14 @@ export function VoiceRecorderBar({
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+    }
+    if (displayStreamRef.current) {
+      displayStreamRef.current.getTracks().forEach((t) => t.stop());
+      displayStreamRef.current = null;
+    }
 
     cleanupTimersAndWs();
     adaptiveBufferRef.current = [];
@@ -420,8 +559,25 @@ export function VoiceRecorderBar({
   }, []);
 
   const handleUserStopRecording = () => {
+    const shouldAutoSummarize =
+      autoSummarizeOnStopRef.current && Boolean(onAutoSummarizeRef.current);
+    pendingAutoSummarizeRef.current = shouldAutoSummarize;
+    const hadRecorder = Boolean(
+      mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive"
+    );
+    const pendingFlush = adaptiveFlushPromiseRef.current;
+
     stopAllCapture();
     onCleanRecordingStopRef.current?.();
+
+    if (shouldAutoSummarize && !hadRecorder) {
+      pendingAutoSummarizeRef.current = false;
+      void (async () => {
+        if (pendingFlush) await pendingFlush.catch(() => {});
+        await new Promise((r) => setTimeout(r, 250));
+        onAutoSummarizeRef.current?.(null);
+      })();
+    }
   };
 
   const switchToAdaptiveFallback = (reason?: string, scheduleReconnect = true) => {
@@ -458,6 +614,14 @@ export function VoiceRecorderBar({
 
   const openLiveWebSocket = (isRetry = false) => {
     if (!isRecordingActiveRef.current) return;
+    // Vercel serverless functions do not support persistent WebSockets — go straight to adaptive HTTP chunks
+    if (
+      typeof window !== "undefined" &&
+      window.location.hostname.endsWith(".vercel.app")
+    ) {
+      switchToAdaptiveFallback(undefined, false);
+      return;
+    }
     cleanupTimersAndWs();
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -580,7 +744,7 @@ export function VoiceRecorderBar({
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      const micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           echoCancellation: true,
@@ -588,50 +752,7 @@ export function VoiceRecorderBar({
           autoGainControl: true,
         },
       });
-      streamRef.current = stream;
-      void requestScreenWakeLock();
-
-      // Capture full audio recording via MediaRecorder for playback & AI evaluation
-      recordedChunksRef.current = [];
-      if (typeof MediaRecorder !== "undefined") {
-        const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-          ? "audio/webm;codecs=opus"
-          : MediaRecorder.isTypeSupported("audio/webm")
-          ? "audio/webm"
-          : "";
-        const recorder = mimeType
-          ? new MediaRecorder(stream, { mimeType })
-          : new MediaRecorder(stream);
-        recorder.ondataavailable = (ev) => {
-          if (ev.data.size > 0) {
-            recordedChunksRef.current.push(ev.data);
-            onAutoSaveAudioChunkRef.current?.(ev.data, recorder.mimeType || "audio/webm");
-          }
-        };
-        recorder.onstop = () => {
-          if (recordedChunksRef.current.length > 0 && isMountedRef.current) {
-            const mime = recorder.mimeType || "audio/webm";
-            const blob = new Blob(recordedChunksRef.current, { type: mime });
-            setRecordedAudioUrl(URL.createObjectURL(blob));
-            const reader = new FileReader();
-            reader.onload = () => {
-              const res = String(reader.result || "");
-              const commaIdx = res.indexOf(",");
-              const b64 = commaIdx >= 0 ? res.slice(commaIdx + 1) : res;
-              if (b64) {
-                onAudioCapturedRef.current?.({
-                  base64: b64,
-                  mimeType: mime,
-                  fileName: "rekaman-langsung.webm",
-                });
-              }
-            };
-            reader.readAsDataURL(blob);
-          }
-        };
-        recorder.start(1000);
-        mediaRecorderRef.current = recorder;
-      }
+      micStreamRef.current = micStream;
 
       // Initialize AudioContext cleanly (with native sample rate fallback + linear resampling)
       let audioCtx: AudioContext;
@@ -646,11 +767,132 @@ export function VoiceRecorderBar({
       audioCtxRef.current = audioCtx;
       const sourceSampleRate = audioCtx.sampleRate;
 
-      const source = audioCtx.createMediaStreamSource(stream);
+      let recordingStream: MediaStream = micStream;
       const analyser = audioCtx.createAnalyser();
       analyser.fftSize = 64;
       analyserRef.current = analyser;
-      source.connect(analyser);
+
+      if (audioSourceMode === "dual" && canCaptureTabAudio) {
+        try {
+          const displayStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            },
+          });
+          displayStreamRef.current = displayStream;
+
+          const remoteAudioTracks = displayStream.getAudioTracks();
+          if (remoteAudioTracks.length === 0) {
+            setEngineNotice(
+              "Audio tab belum dicentang saat berbagi layar — merekam suara dari mikrofon saja. Centang 'Bagikan audio tab' agar percakapan 2 arah ikut terekam."
+            );
+            displayStream.getTracks().forEach((t) => t.stop());
+            displayStreamRef.current = null;
+            const micSource = audioCtx.createMediaStreamSource(micStream);
+            micSource.connect(analyser);
+          } else {
+            // Mix microphone + remote tab audio into a single MediaStreamDestination
+            const mixerDest = audioCtx.createMediaStreamDestination();
+            const micSource = audioCtx.createMediaStreamSource(micStream);
+            const remoteSource = audioCtx.createMediaStreamSource(
+              new MediaStream(remoteAudioTracks)
+            );
+            const micGain = audioCtx.createGain();
+            micGain.gain.value = 1.0;
+            const remoteGain = audioCtx.createGain();
+            remoteGain.gain.value = 1.0;
+
+            micSource.connect(micGain);
+            remoteSource.connect(remoteGain);
+            micGain.connect(mixerDest);
+            remoteGain.connect(mixerDest);
+            micGain.connect(analyser);
+            remoteGain.connect(analyser);
+
+            recordingStream = mixerDest.stream;
+
+            // Stop capture cleanly if user clicks "Stop sharing" in browser bar
+            displayStream.getVideoTracks()[0]?.addEventListener("ended", () => {
+              if (isRecordingActiveRef.current) {
+                handleUserStopRecording();
+              }
+            });
+          }
+        } catch {
+          setEngineNotice(
+            "Berbagi audio tab dibatalkan — melanjutkan perekaman menggunakan mikrofon saja."
+          );
+          const micSource = audioCtx.createMediaStreamSource(micStream);
+          micSource.connect(analyser);
+        }
+      } else {
+        const micSource = audioCtx.createMediaStreamSource(micStream);
+        micSource.connect(analyser);
+      }
+
+      streamRef.current = recordingStream;
+      void requestScreenWakeLock();
+
+      // Capture full audio recording via MediaRecorder for playback, AI evaluation & auto-summary
+      recordedChunksRef.current = [];
+      if (typeof MediaRecorder !== "undefined") {
+        const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+          ? "audio/webm;codecs=opus"
+          : MediaRecorder.isTypeSupported("audio/webm")
+          ? "audio/webm"
+          : "";
+        const recorder = mimeType
+          ? new MediaRecorder(recordingStream, { mimeType })
+          : new MediaRecorder(recordingStream);
+        recorder.ondataavailable = (ev) => {
+          if (ev.data.size > 0) {
+            recordedChunksRef.current.push(ev.data);
+            onAutoSaveAudioChunkRef.current?.(ev.data, recorder.mimeType || "audio/webm");
+          }
+        };
+        recorder.onstop = () => {
+          const triggerAuto = pendingAutoSummarizeRef.current;
+          pendingAutoSummarizeRef.current = false;
+
+          if (recordedChunksRef.current.length > 0 && isMountedRef.current) {
+            const mime = recorder.mimeType || "audio/webm";
+            const blob = new Blob(recordedChunksRef.current, { type: mime });
+            setRecordedAudioUrl(URL.createObjectURL(blob));
+            const reader = new FileReader();
+            reader.onload = () => {
+              const res = String(reader.result || "");
+              const commaIdx = res.indexOf(",");
+              const b64 = commaIdx >= 0 ? res.slice(commaIdx + 1) : res;
+              const payload: CapturedAudioPayload | null = b64
+                ? {
+                    base64: b64,
+                    mimeType: mime,
+                    fileName: "rekaman-percakapan.webm",
+                  }
+                : null;
+              if (payload) {
+                onAudioCapturedRef.current?.(payload);
+              }
+              if (triggerAuto) {
+                void (async () => {
+                  const flushP = adaptiveFlushPromiseRef.current;
+                  if (flushP) await flushP.catch(() => {});
+                  await new Promise((r) => setTimeout(r, 250));
+                  onAutoSummarizeRef.current?.(payload);
+                })();
+              }
+            };
+            reader.readAsDataURL(blob);
+          } else if (triggerAuto) {
+            onAutoSummarizeRef.current?.(null);
+          }
+        };
+        recorder.start(1000);
+        mediaRecorderRef.current = recorder;
+      }
 
       // Silent gain sink prevents audio echo while keeping graph active
       const silentGain = audioCtx.createGain();
@@ -903,6 +1145,77 @@ export function VoiceRecorderBar({
         )}
       </div>
 
+      {/* Secondary Conversation Options Bar: 2-Way Source + Auto-Summarize Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            Sumber Audio:
+          </span>
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+            <button
+              type="button"
+              onClick={() => setAudioSourceMode("mic")}
+              disabled={isRecording || isConnecting}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                audioSourceMode === "mic"
+                  ? "bg-white dark:bg-slate-900 text-sky-700 dark:text-sky-300 shadow-xs"
+                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+              }`}
+            >
+              <Mic className="w-3 h-3" />
+              Mikrofon
+            </button>
+            <button
+              type="button"
+              onClick={() => setAudioSourceMode("dual")}
+              disabled={isRecording || isConnecting || !canCaptureTabAudio}
+              title={
+                canCaptureTabAudio
+                  ? "Rekam suara Anda (Mikrofon) + lawan bicara dari tab browser (Meet/Zoom/WA Web)"
+                  : "Perekaman 2 arah audio tab hanya tersedia di browser desktop (Chrome/Edge)"
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                audioSourceMode === "dual"
+                  ? "bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs"
+                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+              }`}
+            >
+              <Headphones className="w-3 h-3" />
+              Percakapan 2 Arah (Mic + Tab)
+            </button>
+          </div>
+        </div>
+
+        <label className="inline-flex items-center gap-2 text-[11px] font-medium text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={autoSummarizeOnStop}
+            onChange={(e) => setAutoSummarizeOnStop(e.target.checked)}
+            className="rounded border-slate-300 dark:border-slate-600 text-sky-600 focus:ring-sky-500"
+          />
+          Otomatis pisah pembicara &amp; ringkas saat selesai
+        </label>
+      </div>
+
+      {/* Auto-Pipeline Progress Banner */}
+      {autoPipelineStage !== "idle" && autoPipelineMessage && (
+        <div
+          className={`flex items-center gap-2 px-3.5 py-2.5 rounded-xl border text-xs font-medium ${
+            autoPipelineStage === "error"
+              ? "bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300"
+              : autoPipelineStage === "done"
+                ? "bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300"
+                : "bg-indigo-50 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200"
+          }`}
+        >
+          {(autoPipelineStage === "refining" || autoPipelineStage === "summarizing") && (
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          )}
+          {autoPipelineStage === "done" && <Sparkles className="w-3.5 h-3.5 shrink-0" />}
+          <span>{autoPipelineMessage}</span>
+        </div>
+      )}
+
       {engineNotice && (
         <div className="px-3 py-2 rounded-lg bg-amber-50/80 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-200">
           {engineNotice}
@@ -913,6 +1226,59 @@ export function VoiceRecorderBar({
         <div className="px-3 py-2 rounded-lg bg-sky-50/70 dark:bg-sky-950/40 border border-sky-200/70 dark:border-sky-800/60 text-xs text-sky-900 dark:text-sky-200">
           <span className="font-medium mr-1.5">Mendengarkan:</span>
           <span>{interimText}</span>
+        </div>
+      )}
+
+      {/* Periodic Live Mini-Summary Card */}
+      {(isRecording || liveMiniSummary) && transcriptText.trim().length >= 30 && (
+        <div className="p-3.5 rounded-xl bg-gradient-to-br from-sky-50/70 via-indigo-50/50 to-violet-50/50 dark:from-sky-950/30 dark:via-indigo-950/25 dark:to-violet-950/25 border border-sky-200/70 dark:border-sky-800/60 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300">
+              <Sparkles className="w-3.5 h-3.5" />
+              Ringkasan Sementara Langsung
+              {liveMiniSummary && (
+                <span className="font-normal text-slate-500 dark:text-slate-400 tabular-nums">
+                  ·{" "}
+                  {new Date(liveMiniSummary.generatedAtIso).toLocaleTimeString("id-ID", {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshLiveMiniSummary(true)}
+              disabled={isUpdatingMiniSummary}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/80 dark:bg-slate-900/70 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 hover:bg-white cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${isUpdatingMiniSummary ? "animate-spin" : ""}`} />
+              {isUpdatingMiniSummary ? "Merangkum..." : "Perbarui"}
+            </button>
+          </div>
+
+          {liveMiniSummary ? (
+            <div className="space-y-1.5 text-xs text-slate-700 dark:text-slate-200">
+              <p className="font-medium leading-snug">{liveMiniSummary.headline}</p>
+              {liveMiniSummary.bullets.length > 0 && (
+                <ul className="list-disc pl-4 space-y-0.5 text-slate-600 dark:text-slate-300">
+                  {liveMiniSummary.bullets.map((b, i) => (
+                    <li key={i}>{b}</li>
+                  ))}
+                </ul>
+              )}
+              {liveMiniSummary.openQuestion && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  <strong>Masih terbuka:</strong> {liveMiniSummary.openQuestion}
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Ringkasan sementara akan muncul otomatis saat percakapan berlangsung, atau klik{" "}
+              <strong>Perbarui</strong> untuk merangkum sekarang.
+            </p>
+          )}
         </div>
       )}
 

@@ -31,6 +31,7 @@ import {
 } from "lucide-react";
 import {
   db,
+  formatFirebaseAuthError,
   getWorkspaceAccessToken,
   handleFirestoreError,
   initFirebaseAuth,
@@ -947,9 +948,7 @@ export default function App() {
         void loadCalendarEvents(result.accessToken);
       }
     } catch (err) {
-      setSmartAlertBanner(
-        err instanceof Error ? err.message : "Gagal masuk dengan Google."
-      );
+      setSmartAlertBanner(formatFirebaseAuthError(err));
     }
   };
 

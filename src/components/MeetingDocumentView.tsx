@@ -11,6 +11,7 @@ import {
   FileSignature,
   FileSpreadsheet,
   FileText,
+  MessageSquareText,
   Orbit,
   Plus,
   Search,
@@ -28,6 +29,11 @@ import { VoiceRecorderBar } from "./VoiceRecorderBar";
 import { MeetingCopilotPanel } from "./MeetingCopilotPanel";
 import { NotulisStudioPanel } from "./NotulisStudioPanel";
 import { MeetingIntelligence3DPanel } from "./MeetingIntelligence3DPanel";
+import {
+  escapeSpeakerRegExp,
+  parseSpeakerTurns,
+  SpeakerDialogView,
+} from "./SpeakerDialogView";
 import {
   RecordingAnalysisPanel,
   type CapturedAudioPayload,
@@ -133,13 +139,24 @@ export function MeetingDocumentView({
   );
   const [docSearchQuery, setDocSearchQuery] = useState("");
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
-  const [isTranscriptEditing, setIsTranscriptEditing] = useState(false);
+  const [transcriptViewMode, setTranscriptViewMode] = useState<"dialog" | "edit">(() =>
+    parseSpeakerTurns(meeting.content.transcript).hasDetectedSpeakers ? "dialog" : "edit"
+  );
   const [isRefiningTranscript, setIsRefiningTranscript] = useState(false);
+  const [autoPipelineStage, setAutoPipelineStage] = useState<
+    "idle" | "refining" | "summarizing" | "done" | "error"
+  >("idle");
+  const [autoPipelineMessage, setAutoPipelineMessage] = useState<string | null>(null);
   const [isGeneratingBriefing, setIsGeneratingBriefing] = useState(false);
   const [briefingAudioUrl, setBriefingAudioUrl] = useState<string | null>(null);
   const [newTaskText, setNewTaskText] = useState("");
   const [exportedDocUrl, setExportedDocUrl] = useState<string | null>(null);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
+
+  const latestMeetingRef = useRef(meeting);
+  useEffect(() => {
+    latestMeetingRef.current = meeting;
+  }, [meeting]);
 
   const matchRefs = useRef<Map<number, HTMLElement>>(new Map());
   const registerMatchRef = (idx: number, el: HTMLElement | null) => {
@@ -156,8 +173,13 @@ export function MeetingDocumentView({
     setActiveMatchIndex(0);
     setExportedDocUrl(null);
     setActionBanner(null);
+    setAutoPipelineStage("idle");
+    setAutoPipelineMessage(null);
     setCapturedAudio(recoveredAudio?.payload ?? null);
     setBriefingAudioUrl(null);
+    setTranscriptViewMode(
+      parseSpeakerTurns(meeting.content.transcript).hasDetectedSpeakers ? "dialog" : "edit"
+    );
   }, [meeting.id]);
 
   useEffect(() => {
@@ -252,7 +274,8 @@ export function MeetingDocumentView({
   };
 
   const handleRefineTranscript = async () => {
-    if (!meeting.content.transcript.trim() || isRefiningTranscript) return;
+    const current = latestMeetingRef.current;
+    if (!current.content.transcript.trim() || isRefiningTranscript) return;
     setIsRefiningTranscript(true);
     setActionBanner(null);
     try {
@@ -260,20 +283,145 @@ export function MeetingDocumentView({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          transcript: meeting.content.transcript,
-          language: meeting.language,
+          transcript: current.content.transcript,
+          language: current.language,
         }),
       });
       const data = (await resp.json()) as { refinedTranscript?: string; error?: string };
       if (!resp.ok || !data.refinedTranscript) {
         throw new Error(data.error || "Gagal merapikan transkrip dengan AI.");
       }
-      updateContent({ transcript: data.refinedTranscript });
+      onUpdateMeeting({
+        ...current,
+        updatedAtIso: new Date().toISOString(),
+        content: { ...current.content, transcript: data.refinedTranscript },
+      });
+      setTranscriptViewMode("dialog");
       setActionBanner("Transkrip berhasil dirapikan & dikelompokkan pembicaranya oleh AI.");
     } catch (err) {
       setActionBanner(err instanceof Error ? err.message : "Gagal merapikan transkrip.");
     } finally {
       setIsRefiningTranscript(false);
+    }
+  };
+
+  const handleRenameSpeaker = (oldName: string, newName: string) => {
+    const trimmedOld = oldName.trim();
+    const trimmedNew = newName.trim();
+    if (!trimmedOld || !trimmedNew || trimmedOld === trimmedNew) return;
+    const current = latestMeetingRef.current;
+    const pattern = new RegExp(
+      `^(\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\]\\s*)?(?:\\*\\*)?${escapeSpeakerRegExp(trimmedOld)}(?=\\s*(?:\\(\\d{1,2}:\\d{2}(?::\\d{2})?\\))?(?:\\*\\*)?\\s*:)`,
+      "gm"
+    );
+    const updatedTranscript = current.content.transcript.replace(pattern, (_m, ts) => {
+      return `${ts ?? ""}${trimmedNew}`;
+    });
+    const nextParticipants = Array.from(
+      new Set([
+        ...current.content.participants.filter((p) => p !== trimmedOld),
+        trimmedNew,
+      ])
+    );
+    onUpdateMeeting({
+      ...current,
+      updatedAtIso: new Date().toISOString(),
+      content: {
+        ...current.content,
+        transcript: updatedTranscript,
+        participants: nextParticipants,
+      },
+    });
+    setActionBanner(`Nama pembicara "${trimmedOld}" diubah menjadi "${trimmedNew}".`);
+  };
+
+  const handleAutoSummarizeAfterStop = async (audioPayload: CapturedAudioPayload | null) => {
+    let workingMeeting = latestMeetingRef.current;
+    let workingTranscript = workingMeeting.content.transcript.trim();
+
+    try {
+      // Step 1: If live transcript is sparse but full audio exists, transcribe entire audio first
+      if (workingTranscript.length < 15 && audioPayload?.base64) {
+        setAutoPipelineStage("refining");
+        setAutoPipelineMessage("Mengubah rekaman suara percakapan menjadi teks...");
+        const trResp = await fetch("/api/transcribe-audio", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            audioBase64: audioPayload.base64,
+            mimeType: audioPayload.mimeType,
+            language: workingMeeting.language,
+          }),
+        });
+        const trData = (await trResp.json()) as { transcript?: string; error?: string };
+        if (trResp.ok && trData.transcript?.trim()) {
+          workingTranscript = trData.transcript.trim();
+          workingMeeting = {
+            ...latestMeetingRef.current,
+            updatedAtIso: new Date().toISOString(),
+            content: {
+              ...latestMeetingRef.current.content,
+              transcript: workingTranscript,
+            },
+          };
+          onUpdateMeeting(workingMeeting);
+        }
+      }
+
+      if (workingTranscript.length < 15) {
+        setAutoPipelineStage("idle");
+        setAutoPipelineMessage(null);
+        return;
+      }
+
+      // Step 2: Refine & separate speaker turns automatically
+      setAutoPipelineStage("refining");
+      setAutoPipelineMessage("Merapikan dialog & memisahkan pembicara secara otomatis...");
+      setIsRefiningTranscript(true);
+      try {
+        const refResp = await fetch("/api/refine-transcript", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            transcript: workingTranscript,
+            language: workingMeeting.language,
+          }),
+        });
+        const refData = (await refResp.json()) as { refinedTranscript?: string };
+        if (refResp.ok && refData.refinedTranscript?.trim()) {
+          workingTranscript = refData.refinedTranscript.trim();
+          workingMeeting = {
+            ...latestMeetingRef.current,
+            updatedAtIso: new Date().toISOString(),
+            content: {
+              ...latestMeetingRef.current.content,
+              transcript: workingTranscript,
+            },
+          };
+          onUpdateMeeting(workingMeeting);
+          setTranscriptViewMode("dialog");
+        }
+      } finally {
+        setIsRefiningTranscript(false);
+      }
+
+      // Step 3: Automatically summarize conversation into minutes, decisions & tasks
+      setAutoPipelineStage("summarizing");
+      setAutoPipelineMessage("Menyusun ringkasan otomatis, poin utama, keputusan & tugas...");
+      await onSummarizeAi(workingMeeting);
+
+      setAutoPipelineStage("done");
+      setAutoPipelineMessage(
+        "Percakapan selesai dipisah per pembicara dan diringkas otomatis!"
+      );
+      setDocTab("minutes");
+    } catch (err) {
+      setAutoPipelineStage("error");
+      setAutoPipelineMessage(
+        err instanceof Error
+          ? err.message
+          : "Gagal menyelesaikan perangkuman otomatis percakapan."
+      );
     }
   };
 
@@ -573,8 +721,12 @@ export function MeetingDocumentView({
       {/* Voice Recording & Multi-Language Real-Time Transcription */}
       <VoiceRecorderBar
         meetingId={meeting.id}
+        meetingTitle={meeting.content.title}
+        transcriptText={meeting.content.transcript}
         selectedLanguage={meeting.language}
         recoveredAudioUrl={recoveredAudio?.objectUrl ?? null}
+        autoPipelineStage={autoPipelineStage}
+        autoPipelineMessage={autoPipelineMessage}
         onLanguageChange={(lang) =>
           onUpdateMeeting({ ...meeting, language: lang, updatedAtIso: new Date().toISOString() })
         }
@@ -586,6 +738,7 @@ export function MeetingDocumentView({
           onAutoSaveAudioChunk?.(meeting, chunk, mimeType)
         }
         onCleanRecordingStop={() => onCleanRecordingStop?.(meeting.id)}
+        onAutoSummarizeAfterStop={(audio) => void handleAutoSummarizeAfterStop(audio)}
       />
 
       {/* Segmented Workspace Switcher */}
@@ -836,9 +989,9 @@ export function MeetingDocumentView({
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Transkrip Suara &amp; Catatan Rapat
+                Transkrip Suara &amp; Dialog Percakapan
               </h3>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => void handleRefineTranscript()}
@@ -846,27 +999,38 @@ export function MeetingDocumentView({
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <Wand2 className="w-3.5 h-3.5" />
-                  {isRefiningTranscript ? "Merapikan..." : "Rapikan & Deteksi Pembicara AI"}
+                  {isRefiningTranscript ? "Merapikan..." : "Pisah Pembicara AI"}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setIsTranscriptEditing((v) => !v)}
-                  className="text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  {isTranscriptEditing ? "Mode Baca & Sorot Pencarian" : "Edit Teks Manual"}
-                </button>
+
+                <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                  <button
+                    type="button"
+                    onClick={() => setTranscriptViewMode("dialog")}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                      transcriptViewMode === "dialog"
+                        ? "bg-white dark:bg-slate-900 text-sky-700 dark:text-sky-300 shadow-xs"
+                        : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                    }`}
+                  >
+                    <MessageSquareText className="w-3 h-3" />
+                    Dialog
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTranscriptViewMode("edit")}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                      transcriptViewMode === "edit"
+                        ? "bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs"
+                        : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                    }`}
+                  >
+                    Edit Teks
+                  </button>
+                </div>
               </div>
             </div>
 
-            {isTranscriptEditing || !docSearchQuery.trim() ? (
-              <textarea
-                value={meeting.content.transcript}
-                onChange={(e) => updateContent({ transcript: e.target.value })}
-                rows={14}
-                placeholder="Transkrip suara real-time akan muncul otomatis di sini. Anda juga bisa mengetik atau menempelkan catatan rapat secara langsung..."
-                className="w-full p-3.5 text-sm leading-relaxed rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/40 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 resize-y"
-              />
-            ) : (
+            {docSearchQuery.trim() ? (
               <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/40 text-sm leading-relaxed text-slate-800 dark:text-slate-100 whitespace-pre-wrap max-h-[420px] overflow-y-auto">
                 <HighlightedText
                   text={meeting.content.transcript}
@@ -876,6 +1040,21 @@ export function MeetingDocumentView({
                   registerMatchRef={registerMatchRef}
                 />
               </div>
+            ) : transcriptViewMode === "dialog" ? (
+              <SpeakerDialogView
+                transcript={meeting.content.transcript}
+                isRefining={isRefiningTranscript}
+                onRefineSpeakers={handleRefineTranscript}
+                onRenameSpeaker={handleRenameSpeaker}
+              />
+            ) : (
+              <textarea
+                value={meeting.content.transcript}
+                onChange={(e) => updateContent({ transcript: e.target.value })}
+                rows={14}
+                placeholder="Transkrip suara real-time akan muncul otomatis di sini. Anda juga bisa mengetik atau menempelkan catatan rapat secara langsung..."
+                className="w-full p-3.5 text-sm leading-relaxed rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/40 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 resize-y"
+              />
             )}
           </div>
 

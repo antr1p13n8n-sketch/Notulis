@@ -5,6 +5,7 @@ import {
   Code2,
   Copy,
   Database,
+  ExternalLink,
   Eye,
   EyeOff,
   Flame,
@@ -66,6 +67,7 @@ export function FirebaseConfigCard({ onRequestConfirm }: FirebaseConfigCardProps
   const [snippetInput, setSnippetInput] = useState("");
   const [isTesting, setIsTesting] = useState(false);
   const [copiedEnv, setCopiedEnv] = useState(false);
+  const [copiedHost, setCopiedHost] = useState(false);
   const [feedback, setFeedback] = useState<{
     kind: "success" | "error" | "info";
     message: string;
@@ -168,6 +170,30 @@ export function FirebaseConfigCard({ onRequestConfirm }: FirebaseConfigCardProps
       setFeedback({
         kind: "error",
         message: "Gagal menyalin otomatis. Salin secara manual dari kolom formulir.",
+      });
+    }
+  };
+
+  const currentHost =
+    typeof window !== "undefined" ? window.location.hostname : "";
+  const safeConsoleProjectId = encodeURIComponent(
+    form.projectId.trim() || activeFirebaseConfig.projectId || ""
+  );
+
+  const handleCopyCurrentHost = async () => {
+    if (!currentHost) return;
+    try {
+      await navigator.clipboard.writeText(currentHost);
+      setCopiedHost(true);
+      setFeedback({
+        kind: "success",
+        message: `Domain "${currentHost}" disalin. Tempel di Firebase Console → Authentication → Settings → Authorized domains.`,
+      });
+      window.setTimeout(() => setCopiedHost(false), 2500);
+    } catch {
+      setFeedback({
+        kind: "error",
+        message: `Salin domain ini secara manual: ${currentHost}`,
       });
     }
   };
@@ -354,14 +380,41 @@ export function FirebaseConfigCard({ onRequestConfirm }: FirebaseConfigCardProps
             </div>
           </div>
 
-          <div className="flex items-start gap-2 p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 text-[11px] text-slate-600 dark:text-slate-400">
-            <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-            <span>
-              Konfigurasi web Firebase bersifat publik di browser dan dilindungi oleh{" "}
-              <strong>Firestore Security Rules</strong> serta daftar <strong>Authorized Domains</strong>.
-              Jangan pernah memasukkan <code className="font-mono">GEMINI_API_KEY</code> di form ini—simpan{" "}
-              <code className="font-mono">GEMINI_API_KEY</code> hanya di Environment Variables server Vercel.
-            </span>
+          <div className="flex flex-col gap-2 p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50 text-[11px] text-slate-600 dark:text-slate-400">
+            <div className="flex items-start gap-2">
+              <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                Konfigurasi web Firebase bersifat publik di browser dan dilindungi oleh{" "}
+                <strong>Firestore Security Rules</strong> serta daftar <strong>Authorized Domains</strong>.
+                Jangan pernah memasukkan <code className="font-mono">GEMINI_API_KEY</code> di form ini—simpan{" "}
+                <code className="font-mono">GEMINI_API_KEY</code> hanya di Environment Variables server Vercel.
+              </span>
+            </div>
+            {safeConsoleProjectId && (
+              <div className="flex flex-wrap items-center gap-3 pl-6">
+                <a
+                  href={`https://console.firebase.google.com/project/${safeConsoleProjectId}/authentication/providers`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-300 hover:underline"
+                >
+                  Buka Authentication ({form.projectId.trim() || activeFirebaseConfig.projectId})
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+                {currentHost && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyCurrentHost()}
+                    className="inline-flex items-center gap-1 font-medium text-sky-700 dark:text-sky-400 hover:underline cursor-pointer"
+                  >
+                    {copiedHost ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    {copiedHost
+                      ? "Domain tersalin"
+                      : `Salin domain: ${currentHost}`}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {feedback && (

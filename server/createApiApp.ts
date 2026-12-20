@@ -807,6 +807,66 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
     }
   });
 
+  // Live periodic mini-summary while a conversation is actively being recorded
+  app.post("/api/live-mini-summary", async (req, res) => {
+    try {
+      const { transcript, title, language } = req.body as {
+        transcript?: string;
+        title?: string;
+        language?: string;
+      };
+      const cleaned = (transcript ?? "").trim();
+      if (cleaned.length < 30) {
+        res.status(400).json({
+          error: "Transkrip percakapan minimal 30 karakter untuk membuat ringkasan sementara.",
+        });
+        return;
+      }
+
+      const targetLang = language === "en" ? "English" : "Bahasa Indonesia";
+      const ai = createGeminiClient();
+      const interaction = await ai.interactions.create({
+        model: "gemini-helium",
+        input: `Judul: ${title || "Percakapan Rapat"}\n\nPotongan Transkrip Sejauh Ini:\n${cleaned.slice(-10000)}`,
+        system_instruction: `Anda adalah pencatat cepat percakapan langsung. Buat ringkasan sementara yang sangat padat dan mudah dipindai dalam ${targetLang}:
+- headline: 1 kalimat pendek inti pembicaraan saat ini.
+- bullets: 2 sampai 4 poin penting terbaru (fakta/keputusan sementara).
+- openQuestion: 1 hal yang masih terbuka atau perlu diperjelas (kosongkan string "" jika tidak ada).`,
+        generation_config: { thinking_level: "low" },
+        store: false,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: {
+            type: "object",
+            properties: {
+              headline: { type: "string" },
+              bullets: { type: "array", items: { type: "string" } },
+              openQuestion: { type: "string" },
+            },
+            required: ["headline", "bullets", "openQuestion"],
+          },
+        },
+      });
+
+      const rawText = (interaction.output_text ?? "{}").trim();
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      res.json({
+        generatedAtIso: new Date().toISOString(),
+        headline: String(parsed.headline || ""),
+        bullets: Array.isArray(parsed.bullets)
+          ? parsed.bullets.map(String).filter(Boolean).slice(0, 4)
+          : [],
+        openQuestion: String(parsed.openQuestion || ""),
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Gagal memperbarui ringkasan sementara AI.";
+      console.error("[/api/live-mini-summary] Error:", message);
+      res.status(500).json({ error: message });
+    }
+  });
+
   // Server-side background job runner (continues running even if user closes app window on Node host)
   const backgroundJobs = new Map<
     string,

@@ -77,18 +77,59 @@ export async function testFirebaseCandidateConfig(
     if (!tempAuth.app.options.apiKey) {
       return { ok: false, message: "Konfigurasi Auth Firebase tidak valid." };
     }
+
+    // 1. Check Firebase Authentication readiness via Identity Toolkit
+    let authWarning = "";
+    try {
+      const continueUri =
+        typeof window !== "undefined" ? window.location.origin : "http://localhost";
+      const authProbeResp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:createAuthUri?key=${encodeURIComponent(
+          normalized.apiKey
+        )}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            identifier: "probe@example.com",
+            continueUri,
+          }),
+        }
+      );
+      if (!authProbeResp.ok) {
+        const authErrJson = (await authProbeResp.json().catch(() => ({}))) as {
+          error?: { message?: string };
+        };
+        const code = authErrJson.error?.message || "";
+        if (code.includes("CONFIGURATION_NOT_FOUND")) {
+          authWarning = `Firestore siap, tetapi Firebase Authentication belum diaktifkan di proyek "${normalized.projectId}". Buka Firebase Console → Authentication → klik "Get started" lalu aktifkan Google Sign-In.`;
+        } else if (code.includes("API_KEY_INVALID")) {
+          return {
+            ok: false,
+            message: `API Key Firebase ditolak oleh Google untuk proyek "${normalized.projectId}". Periksa kembali apiKey.`,
+          };
+        }
+      }
+    } catch {
+      // Ignore network hiccup on auth probe; proceed with Firestore probe
+    }
+
+    // 2. Check Firestore reachability (non-destructive)
     const dbId = normalized.firestoreDatabaseId?.trim();
     const tempDb = dbId ? getFirestore(tempApp, dbId) : getFirestore(tempApp);
-    // Non-destructive connectivity probe with short timeout
     await Promise.race([
       getDocFromServer(doc(tempDb, "test", "connection")),
       new Promise<never>((_, reject) =>
         setTimeout(() => reject(new Error("timeout")), 5000)
       ),
     ]);
+
+    if (authWarning) {
+      return { ok: false, message: authWarning };
+    }
     return {
       ok: true,
-      message: `Koneksi berhasil ke proyek "${normalized.projectId}".`,
+      message: `Koneksi Firestore & Authentication berhasil ke proyek "${normalized.projectId}".`,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -96,7 +137,7 @@ export async function testFirebaseCandidateConfig(
     if (msg.toLowerCase().includes("permission") || msg.toLowerCase().includes("missing or insufficient")) {
       return {
         ok: true,
-        message: `Proyek "${normalized.projectId}" berhasil dijangkau (server Firestore merespons). Pastikan Firestore Rules sudah diterapkan.`,
+        message: `Proyek "${normalized.projectId}" berhasil dijangkau (server Firestore merespons). Pastikan Authentication & Firestore Rules sudah aktif.`,
       };
     }
     if (msg === "timeout") {
@@ -120,11 +161,19 @@ export const WORKSPACE_SCOPES = [
   "https://www.googleapis.com/auth/drive.file",
 ] as const;
 
-const provider = new GoogleAuthProvider();
+const isAiStudioDefaultProject =
+  activeFirebaseConfig.projectId === "gen-lang-client-0052944944";
+
+const basicGoogleProvider = new GoogleAuthProvider();
+basicGoogleProvider.setCustomParameters({
+  prompt: "select_account",
+});
+
+const workspaceGoogleProvider = new GoogleAuthProvider();
 for (const scope of WORKSPACE_SCOPES) {
-  provider.addScope(scope);
+  workspaceGoogleProvider.addScope(scope);
 }
-provider.setCustomParameters({
+workspaceGoogleProvider.setCustomParameters({
   prompt: "select_account",
 });
 
@@ -134,6 +183,40 @@ let cachedAccessToken: string | null = null;
 
 export function getWorkspaceAccessToken(): string | null {
   return cachedAccessToken;
+}
+
+export function formatFirebaseAuthError(error: unknown): string {
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? String((error as { code?: unknown }).code ?? "")
+      : "";
+  const rawMessage = error instanceof Error ? error.message : String(error ?? "");
+  const projectId = activeFirebaseConfig.projectId || "proyek-anda";
+  const host =
+    typeof window !== "undefined" ? window.location.hostname : "domain-aplikasi-anda";
+
+  if (code === "auth/configuration-not-found" || rawMessage.includes("CONFIGURATION_NOT_FOUND")) {
+    return `Firebase Authentication belum diaktifkan di proyek "${projectId}". Buka Firebase Console → Authentication → klik "Get started" (Mulai), lalu aktifkan metode login Google dan tambahkan "${host}" ke Authorized domains.`;
+  }
+  if (code === "auth/operation-not-allowed") {
+    return `Metode login Google belum diaktifkan di proyek "${projectId}". Buka Firebase Console → Authentication → Sign-in method → aktifkan Google.`;
+  }
+  if (code === "auth/unauthorized-domain") {
+    return `Domain "${host}" belum diizinkan pada proyek "${projectId}". Tambahkan "${host}" di Firebase Console → Authentication → Settings → Authorized domains.`;
+  }
+  if (code === "auth/invalid-api-key" || rawMessage.includes("API_KEY_INVALID")) {
+    return `API Key Firebase untuk proyek "${projectId}" tidak valid. Periksa kembali di menu Sinkronisasi & Cadangan → Konfigurasi Firebase.`;
+  }
+  if (code === "auth/popup-blocked") {
+    return "Jendela pop-up login Google diblokir oleh browser. Izinkan pop-up untuk situs ini lalu coba lagi.";
+  }
+  if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
+    return "Jendela login Google ditutup sebelum proses masuk selesai.";
+  }
+  if (code === "auth/network-request-failed") {
+    return "Koneksi internet ke server Firebase Auth terputus. Periksa jaringan Anda lalu coba lagi.";
+  }
+  return rawMessage || "Gagal masuk dengan Google.";
 }
 
 export function initFirebaseAuth(
@@ -151,15 +234,22 @@ export function initFirebaseAuth(
   });
 }
 
-export async function signInWithGoogleWorkspace(): Promise<{
+export async function signInWithGoogleWorkspace(options?: {
+  includeWorkspaceScopes?: boolean;
+}): Promise<{
   user: User;
   accessToken: string | null;
 }> {
   isSigningIn = true;
   try {
-    const result = await signInWithPopup(auth, provider);
+    const useWorkspaceScopes =
+      options?.includeWorkspaceScopes ?? isAiStudioDefaultProject;
+    const selectedProvider = useWorkspaceScopes
+      ? workspaceGoogleProvider
+      : basicGoogleProvider;
+    const result = await signInWithPopup(auth, selectedProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
-    cachedAccessToken = credential?.accessToken ?? null;
+    cachedAccessToken = useWorkspaceScopes ? (credential?.accessToken ?? null) : null;
     return {
       user: result.user,
       accessToken: cachedAccessToken,
