@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { Check, Pencil, Users, Wand2, X } from "lucide-react";
+import { Check, Pencil, Trash2, Users, Wand2, X } from "lucide-react";
+import type { ConfirmDialogRequest } from "../types/meeting";
 
 interface SpeakerTurn {
   id: string;
@@ -13,6 +14,8 @@ interface SpeakerDialogViewProps {
   isRefining: boolean;
   onRefineSpeakers: () => Promise<void>;
   onRenameSpeaker: (oldName: string, newName: string) => void;
+  onChangeTranscript?: (nextTranscript: string) => void;
+  onRequestConfirm?: (req: ConfirmDialogRequest) => void;
 }
 
 const SPEAKER_PALETTES = [
@@ -129,14 +132,37 @@ export function escapeSpeakerRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function serializeSpeakerTurns(
+  turns: SpeakerTurn[],
+  hasDetectedSpeakers: boolean
+): string {
+  return turns
+    .map((t) => {
+      const cleanedText = t.text.trim();
+      if (!cleanedText) return "";
+      if (!hasDetectedSpeakers || t.speaker === "Catatan") {
+        return cleanedText;
+      }
+      const tsPrefix = t.timestamp ? `[${t.timestamp}] ` : "";
+      return `${tsPrefix}${t.speaker}: ${cleanedText}`;
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
 export function SpeakerDialogView({
   transcript,
   isRefining,
   onRefineSpeakers,
   onRenameSpeaker,
+  onChangeTranscript,
+  onRequestConfirm,
 }: SpeakerDialogViewProps) {
   const [editingSpeaker, setEditingSpeaker] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
+  const [editingTurnIdx, setEditingTurnIdx] = useState<number | null>(null);
+  const [turnSpeakerDraft, setTurnSpeakerDraft] = useState("");
+  const [turnTextDraft, setTurnTextDraft] = useState("");
 
   const { turns, hasDetectedSpeakers } = useMemo(
     () => parseSpeakerTurns(transcript),
@@ -174,6 +200,56 @@ export function SpeakerDialogView({
     }
     setEditingSpeaker(null);
     setRenameDraft("");
+  };
+
+  const startEditTurn = (idx: number, turn: SpeakerTurn) => {
+    setEditingTurnIdx(idx);
+    setTurnSpeakerDraft(turn.speaker);
+    setTurnTextDraft(turn.text);
+  };
+
+  const cancelEditTurn = () => {
+    setEditingTurnIdx(null);
+    setTurnSpeakerDraft("");
+    setTurnTextDraft("");
+  };
+
+  const commitEditTurn = () => {
+    if (editingTurnIdx === null || !onChangeTranscript) return;
+    const nextText = turnTextDraft.trim();
+    if (!nextText) return;
+    const nextTurns = turns.map((t, idx) => {
+      if (idx !== editingTurnIdx) return t;
+      return {
+        ...t,
+        speaker: hasDetectedSpeakers ? turnSpeakerDraft.trim() || t.speaker : t.speaker,
+        text: nextText,
+      };
+    });
+    onChangeTranscript(serializeSpeakerTurns(nextTurns, hasDetectedSpeakers));
+    cancelEditTurn();
+  };
+
+  const deleteTurn = (idx: number, turn: SpeakerTurn) => {
+    if (!onChangeTranscript) return;
+    const executeDelete = () => {
+      const nextTurns = turns.filter((_, i) => i !== idx);
+      onChangeTranscript(serializeSpeakerTurns(nextTurns, hasDetectedSpeakers));
+      if (editingTurnIdx === idx) cancelEditTurn();
+    };
+    if (onRequestConfirm) {
+      onRequestConfirm({
+        title: "Hapus Baris Percakapan?",
+        description: hasDetectedSpeakers
+          ? `Giliran bicara dari "${turn.speaker}" akan dihapus dari transkrip.`
+          : "Bagian teks transkrip ini akan dihapus.",
+        confirmLabel: "Hapus",
+        variant: "danger",
+        onConfirm: executeDelete,
+      });
+    } else {
+      executeDelete();
+    }
   };
 
   if (!transcript.trim()) {
@@ -275,15 +351,16 @@ export function SpeakerDialogView({
 
       {/* Dialog Bubbles */}
       <div className="max-h-[420px] overflow-y-auto space-y-2.5 pr-1">
-        {turns.map((turn) => {
+        {turns.map((turn, idx) => {
           const palette = speakerColorMap.get(turn.speaker) ?? SPEAKER_PALETTES[0];
           const isAlt =
             hasDetectedSpeakers && speakers.indexOf(turn.speaker) % 2 === 1;
+          const isEditingThis = editingTurnIdx === idx;
 
           return (
             <div
               key={turn.id}
-              className={`flex items-start gap-2.5 ${isAlt ? "flex-row-reverse" : ""}`}
+              className={`group flex items-start gap-2.5 ${isAlt ? "flex-row-reverse" : ""}`}
             >
               <div
                 className={`w-8 h-8 rounded-full flex items-center justify-center text-[11px] font-bold shrink-0 ${palette.avatar}`}
@@ -292,33 +369,99 @@ export function SpeakerDialogView({
                 {hasDetectedSpeakers ? getInitials(turn.speaker) : "NT"}
               </div>
               <div
-                className={`flex-1 max-w-[88%] p-3 rounded-2xl border space-y-1 ${palette.bubble}`}
+                className={`flex-1 max-w-[88%] p-3 rounded-2xl border space-y-1.5 ${palette.bubble}`}
               >
                 <div
-                  className={`flex items-center gap-2 text-[11px] ${
-                    isAlt ? "justify-end" : ""
+                  className={`flex flex-wrap items-center gap-2 text-[11px] ${
+                    isAlt ? "justify-between flex-row-reverse" : "justify-between"
                   }`}
                 >
-                  {hasDetectedSpeakers ? (
-                    <button
-                      type="button"
-                      onClick={() => startRename(turn.speaker)}
-                      className={`font-semibold hover:underline cursor-pointer ${palette.name}`}
-                    >
-                      {turn.speaker}
-                    </button>
-                  ) : (
-                    <span className={`font-semibold ${palette.name}`}>Transkrip</span>
-                  )}
-                  {turn.timestamp && (
-                    <span className="text-slate-400 font-mono tabular-nums">
-                      {turn.timestamp}
-                    </span>
+                  <div className="flex items-center gap-2">
+                    {hasDetectedSpeakers ? (
+                      <button
+                        type="button"
+                        onClick={() => startRename(turn.speaker)}
+                        className={`font-semibold hover:underline cursor-pointer ${palette.name}`}
+                      >
+                        {turn.speaker}
+                      </button>
+                    ) : (
+                      <span className={`font-semibold ${palette.name}`}>Transkrip</span>
+                    )}
+                    {turn.timestamp && (
+                      <span className="text-slate-400 font-mono tabular-nums">
+                        {turn.timestamp}
+                      </span>
+                    )}
+                  </div>
+
+                  {onChangeTranscript && !isEditingThis && (
+                    <div className="flex items-center gap-1 opacity-75 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                      <button
+                        type="button"
+                        onClick={() => startEditTurn(idx, turn)}
+                        aria-label="Edit baris percakapan"
+                        title="Edit dialog"
+                        className="p-1 rounded-md text-slate-500 hover:text-sky-700 dark:hover:text-sky-300 hover:bg-white/70 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteTurn(idx, turn)}
+                        aria-label="Hapus baris percakapan"
+                        title="Hapus dialog"
+                        className="p-1 rounded-md text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-white/70 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
                   )}
                 </div>
-                <p className="text-sm text-slate-800 dark:text-slate-100 leading-relaxed whitespace-pre-wrap">
-                  {turn.text}
-                </p>
+
+                {isEditingThis ? (
+                  <div className="space-y-2 pt-0.5">
+                    {hasDetectedSpeakers && (
+                      <input
+                        type="text"
+                        value={turnSpeakerDraft}
+                        onChange={(e) => setTurnSpeakerDraft(e.target.value)}
+                        placeholder="Nama pembicara..."
+                        className="w-full sm:w-52 px-2.5 py-1 text-xs rounded-lg border border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                      />
+                    )}
+                    <textarea
+                      value={turnTextDraft}
+                      onChange={(e) => setTurnTextDraft(e.target.value)}
+                      rows={3}
+                      autoFocus
+                      className="w-full p-2.5 text-sm leading-relaxed rounded-lg border border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500/40 resize-y"
+                    />
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={cancelEditTurn}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-white/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={commitEditTurn}
+                        disabled={!turnTextDraft.trim()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Check className="w-3 h-3" />
+                        Simpan
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-sm text-slate-800 dark:text-slate-100 leading-relaxed whitespace-pre-wrap">
+                    {turn.text}
+                  </p>
+                )}
               </div>
             </div>
           );

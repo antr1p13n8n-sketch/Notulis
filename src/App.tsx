@@ -3,6 +3,7 @@ import type { User } from "firebase/auth";
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   onSnapshot,
@@ -16,6 +17,7 @@ import {
   BarChart3,
   Bell,
   Calendar,
+  Check,
   Cloud,
   FileText,
   Lock,
@@ -23,10 +25,12 @@ import {
   Menu,
   Mic,
   Moon,
+  Pencil,
   Plus,
   Search,
   ShieldCheck,
   Sun,
+  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -199,6 +203,8 @@ export default function App() {
       new URLSearchParams(window.location.search).get("action") === "new"
   );
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [editingSidebarMeetingId, setEditingSidebarMeetingId] = useState<string | null>(null);
+  const [sidebarTitleDraft, setSidebarTitleDraft] = useState("");
 
   // Auth & Workspace Token State
   const [user, setUser] = useState<User | null>(null);
@@ -1710,6 +1716,59 @@ export default function App() {
     }
   };
 
+  const handleUpdateLocationReminder = async (input: {
+    id: string;
+    title: string;
+    locationName: string;
+    meetingId?: string;
+    latitude: number;
+    longitude: number;
+    radiusMeters: number;
+    triggerOn: "arrive" | "leave";
+  }) => {
+    const nowIso = new Date().toISOString();
+    if (!user) {
+      setLocationReminders((prev) =>
+        prev.map((r) =>
+          r.id === input.id
+            ? {
+                ...r,
+                title: input.title,
+                locationName: input.locationName,
+                meetingId: input.meetingId,
+                latitude: input.latitude,
+                longitude: input.longitude,
+                radiusMeters: input.radiusMeters,
+                triggerOn: input.triggerOn,
+                updatedAtIso: nowIso,
+              }
+            : r
+        )
+      );
+      return;
+    }
+
+    const docRef = doc(db, "users", user.uid, "locationReminders", input.id);
+    try {
+      await updateDoc(docRef, {
+        title: input.title,
+        locationName: input.locationName,
+        meetingId: input.meetingId ? input.meetingId : deleteField(),
+        latitude: input.latitude,
+        longitude: input.longitude,
+        radiusMeters: input.radiusMeters,
+        triggerOn: input.triggerOn,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(
+        err,
+        OperationType.UPDATE,
+        `users/${user.uid}/locationReminders/${input.id}`
+      );
+    }
+  };
+
   const handleToggleLocationReminder = async (reminder: LocationReminderItem) => {
     if (!user) {
       setLocationReminders((prev) =>
@@ -1993,49 +2052,135 @@ export default function App() {
             ) : (
               filteredMeetings.map((m) => {
                 const isSelected = activeMeeting?.id === m.id && activeNav === "notes";
+                const isRenaming = editingSidebarMeetingId === m.id;
                 return (
-                  <button
+                  <div
                     key={m.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedMeetingId(m.id);
-                      setActiveNav("notes");
-                      setMobileSidebarOpen(false);
-                    }}
-                    className={`w-full text-left px-3 py-2.5 rounded-xl transition-colors cursor-pointer space-y-1 ${
+                    className={`group flex items-start gap-1 px-2 py-2 rounded-xl transition-colors ${
                       isSelected
                         ? "bg-gradient-to-r from-sky-50 to-indigo-50 dark:from-sky-950/60 dark:to-indigo-950/50 text-indigo-950 dark:text-sky-100 border border-indigo-200/70 dark:border-indigo-800/60"
                         : "hover:bg-slate-50 dark:hover:bg-slate-800/60 text-slate-700 dark:text-slate-300 border border-transparent"
                     }`}
                   >
-                    <div className="text-xs font-semibold truncate">
-                      {m.content.title || "Rapat Tanpa Judul"}
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 tabular-nums">
-                      <span>
-                        {new Date(m.meetingDate).toLocaleDateString("id-ID", {
-                          day: "numeric",
-                          month: "short",
-                        })}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>{m.language.toUpperCase()}</span>
-                      {m.content.summary && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-sky-600 dark:text-sky-400 font-medium">AI</span>
-                        </>
-                      )}
-                      {m.content.analysis && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-violet-600 dark:text-violet-400 font-semibold">
-                            {m.content.analysis.effectivenessScore}%
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  </button>
+                    {isRenaming ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const nextTitle = sidebarTitleDraft.trim();
+                          handleUpdateMeeting({
+                            ...m,
+                            updatedAtIso: new Date().toISOString(),
+                            content: { ...m.content, title: nextTitle },
+                          });
+                          setEditingSidebarMeetingId(null);
+                          setSidebarTitleDraft("");
+                        }}
+                        className="flex-1 flex items-center gap-1 min-w-0"
+                      >
+                        <input
+                          type="text"
+                          value={sidebarTitleDraft}
+                          onChange={(e) => setSidebarTitleDraft(e.target.value)}
+                          autoFocus
+                          placeholder="Judul rapat..."
+                          className="flex-1 min-w-0 px-2 py-1 text-xs rounded-lg border border-sky-400 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                        />
+                        <button
+                          type="submit"
+                          aria-label="Simpan judul"
+                          className="p-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 shrink-0 cursor-pointer"
+                        >
+                          <Check className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingSidebarMeetingId(null);
+                            setSidebarTitleDraft("");
+                          }}
+                          aria-label="Batal ubah judul"
+                          className="p-1 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 shrink-0 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </form>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedMeetingId(m.id);
+                            setActiveNav("notes");
+                            setMobileSidebarOpen(false);
+                          }}
+                          className="flex-1 min-w-0 text-left px-1 space-y-1 cursor-pointer"
+                        >
+                          <div className="text-xs font-semibold truncate">
+                            {m.content.title || "Rapat Tanpa Judul"}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 tabular-nums">
+                            <span>
+                              {new Date(m.meetingDate).toLocaleDateString("id-ID", {
+                                day: "numeric",
+                                month: "short",
+                              })}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{m.language.toUpperCase()}</span>
+                            {m.content.summary && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-sky-600 dark:text-sky-400 font-medium">
+                                  AI
+                                </span>
+                              </>
+                            )}
+                            {m.content.analysis && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-violet-600 dark:text-violet-400 font-semibold">
+                                  {m.content.analysis.effectivenessScore}%
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </button>
+                        <div className="flex items-center gap-0.5 opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditingSidebarMeetingId(m.id);
+                              setSidebarTitleDraft(m.content.title);
+                            }}
+                            aria-label="Ubah judul rapat"
+                            title="Ubah judul rapat"
+                            className="p-1 rounded-md text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-white/70 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmRequest({
+                                title: "Hapus Catatan Rapat?",
+                                description: `Catatan "${m.content.title || "Rapat Tanpa Judul"}" akan dihapus permanen.`,
+                                confirmLabel: "Hapus Catatan",
+                                variant: "danger",
+                                onConfirm: () => handleDeleteMeeting(m.id),
+                              });
+                            }}
+                            aria-label="Hapus catatan rapat"
+                            title="Hapus catatan rapat"
+                            className="p-1 rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
                 );
               })
             )}
@@ -2170,6 +2315,7 @@ export default function App() {
               geoError={geoError}
               onCaptureCurrentLocation={handleCaptureCurrentLocation}
               onCreateReminder={handleCreateLocationReminder}
+              onUpdateReminder={handleUpdateLocationReminder}
               onToggleReminder={handleToggleLocationReminder}
               onDeleteReminder={handleDeleteLocationReminder}
               onTestTrigger={(rem) =>

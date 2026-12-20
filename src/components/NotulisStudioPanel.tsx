@@ -8,13 +8,16 @@ import {
   Languages,
   Mail,
   MessageSquareText,
+  Pencil,
   Plus,
   Sparkles,
+  Trash2,
   UserPlus,
   Users,
   X,
 } from "lucide-react";
 import type {
+  ConfirmDialogRequest,
   MeetingDecryptedContent,
   MeetingNoteRecord,
   NotulisKitData,
@@ -38,6 +41,7 @@ interface NotulisStudioPanelProps {
     overrides: Partial<MeetingDecryptedContent> & { meetingDate?: string },
     language?: string
   ) => Promise<void>;
+  onRequestConfirm?: (req: ConfirmDialogRequest) => void;
 }
 
 type KitFormatTab = "email" | "whatsapp" | "memo" | "followup";
@@ -46,11 +50,17 @@ export function NotulisStudioPanel({
   meeting,
   onUpdateMeeting,
   onCreateFollowUpMeeting,
+  onRequestConfirm,
 }: NotulisStudioPanelProps) {
   const c = meeting.content;
   const kit = c.notulisKit;
 
   const [participantInput, setParticipantInput] = useState("");
+  const [editingParticipantIdx, setEditingParticipantIdx] = useState<number | null>(null);
+  const [participantDraft, setParticipantDraft] = useState("");
+  const [editingAgendaIdx, setEditingAgendaIdx] = useState<number | null>(null);
+  const [agendaDraft, setAgendaDraft] = useState("");
+  const [newAgendaInput, setNewAgendaInput] = useState("");
   const [formatTab, setFormatTab] = useState<KitFormatTab>("email");
   const [isGeneratingKit, setIsGeneratingKit] = useState(false);
   const [kitError, setKitError] = useState<string | null>(null);
@@ -65,6 +75,11 @@ export function NotulisStudioPanel({
 
   useEffect(() => {
     setParticipantInput("");
+    setEditingParticipantIdx(null);
+    setParticipantDraft("");
+    setEditingAgendaIdx(null);
+    setAgendaDraft("");
+    setNewAgendaInput("");
     setKitError(null);
     setTranslateError(null);
     setTranslated(null);
@@ -110,6 +125,87 @@ export function NotulisStudioPanel({
     updateContent({
       participants: c.participants.filter((_, i) => i !== idx),
     });
+    if (editingParticipantIdx === idx) {
+      setEditingParticipantIdx(null);
+      setParticipantDraft("");
+    }
+  };
+
+  const handleCommitParticipantEdit = () => {
+    if (editingParticipantIdx === null) return;
+    const cleaned = participantDraft.trim();
+    if (cleaned) {
+      updateContent({
+        participants: c.participants.map((p, i) =>
+          i === editingParticipantIdx ? cleaned : p
+        ),
+      });
+    }
+    setEditingParticipantIdx(null);
+    setParticipantDraft("");
+  };
+
+  const handleDeleteKit = () => {
+    const execute = () => {
+      updateContent({ notulisKit: undefined });
+      setEditingAgendaIdx(null);
+      setAgendaDraft("");
+    };
+    if (onRequestConfirm) {
+      onRequestConfirm({
+        title: "Hapus Paket Notula Resmi?",
+        description:
+          "Draf Email, ringkasan WhatsApp, Berita Acara, dan Agenda Rapat Lanjutan yang sudah dibuat akan dihapus.",
+        confirmLabel: "Hapus Paket",
+        variant: "danger",
+        onConfirm: execute,
+      });
+    } else {
+      execute();
+    }
+  };
+
+  const handleAddAgendaItem = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!kit || !newAgendaInput.trim()) return;
+    updateContent({
+      notulisKit: {
+        ...kit,
+        followUpAgenda: [...kit.followUpAgenda, newAgendaInput.trim()],
+      },
+    });
+    setNewAgendaInput("");
+  };
+
+  const handleCommitAgendaEdit = () => {
+    if (!kit || editingAgendaIdx === null) return;
+    const cleaned = agendaDraft.trim();
+    if (cleaned) {
+      updateContent({
+        notulisKit: {
+          ...kit,
+          followUpAgenda: kit.followUpAgenda.map((ag, i) =>
+            i === editingAgendaIdx ? cleaned : ag
+          ),
+        },
+      });
+    }
+    setEditingAgendaIdx(null);
+    setAgendaDraft("");
+  };
+
+  const handleDeleteAgendaItem = (idx: number) => {
+    if (!kit) return;
+    updateContent({
+      notulisKit: {
+        ...kit,
+        followUpAgenda: kit.followUpAgenda.filter((_, i) => i !== idx),
+      },
+    });
+    if (editingAgendaIdx === idx) {
+      setEditingAgendaIdx(null);
+      setAgendaDraft("");
+    }
   };
 
   const hasEnoughContent =
@@ -355,22 +451,80 @@ export function NotulisStudioPanel({
 
             {c.participants.length > 0 ? (
               <div className="flex flex-wrap gap-2">
-                {c.participants.map((name, idx) => (
-                  <span
-                    key={`${name}-${idx}`}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-200"
-                  >
-                    <span>{name}</span>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveParticipant(idx)}
-                      aria-label={`Hapus ${name}`}
-                      className="text-slate-400 hover:text-red-500 cursor-pointer"
+                {c.participants.map((name, idx) =>
+                  editingParticipantIdx === idx ? (
+                    <form
+                      key={`edit-${idx}`}
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleCommitParticipantEdit();
+                      }}
+                      className="inline-flex items-center gap-1"
                     >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </span>
-                ))}
+                      <input
+                        type="text"
+                        value={participantDraft}
+                        onChange={(e) => setParticipantDraft(e.target.value)}
+                        autoFocus
+                        className="w-36 px-2 py-0.5 text-xs rounded-md border border-emerald-400 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+                      />
+                      <button
+                        type="submit"
+                        aria-label="Simpan nama peserta"
+                        className="p-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                      >
+                        <Check className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingParticipantIdx(null);
+                          setParticipantDraft("");
+                        }}
+                        aria-label="Batal ubah peserta"
+                        className="p-1 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </form>
+                  ) : (
+                    <span
+                      key={`${name}-${idx}`}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-xs text-slate-800 dark:text-slate-200"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingParticipantIdx(idx);
+                          setParticipantDraft(name);
+                        }}
+                        title={`Edit nama ${name}`}
+                        className="hover:underline cursor-pointer"
+                      >
+                        {name}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingParticipantIdx(idx);
+                          setParticipantDraft(name);
+                        }}
+                        aria-label={`Edit ${name}`}
+                        className="text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveParticipant(idx)}
+                        aria-label={`Hapus ${name}`}
+                        className="text-slate-400 hover:text-red-500 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  )
+                )}
               </div>
             ) : (
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -395,19 +549,32 @@ export function NotulisStudioPanel({
                 Buat Email Tindak Lanjut, Ringkasan WhatsApp Tim, Berita Acara Resmi, dan Agenda Rapat Lanjutan dalam satu klik.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => void handleGenerateKit()}
-              disabled={isGeneratingKit || !hasEnoughContent}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl bg-gradient-to-r from-sky-600 via-indigo-600 to-violet-600 text-white hover:brightness-110 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              {isGeneratingKit
-                ? "Menyusun Paket..."
-                : kit
-                  ? "Perbarui Paket Notula"
-                  : "Buat Paket Notula AI"}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleGenerateKit()}
+                disabled={isGeneratingKit || !hasEnoughContent}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl bg-gradient-to-r from-sky-600 via-indigo-600 to-violet-600 text-white hover:brightness-110 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {isGeneratingKit
+                  ? "Menyusun Paket..."
+                  : kit
+                    ? "Perbarui Paket Notula"
+                    : "Buat Paket Notula AI"}
+              </button>
+              {kit && (
+                <button
+                  type="button"
+                  onClick={handleDeleteKit}
+                  aria-label="Hapus paket notula resmi"
+                  title="Hapus paket notula resmi"
+                  className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              )}
+            </div>
           </div>
 
           {kitError && (
@@ -578,15 +745,108 @@ export function NotulisStudioPanel({
 
               {formatTab === "followup" && (
                 <div className="space-y-4">
-                  <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/80 space-y-2.5">
-                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                      Usulan Judul: {kit.followUpTitle}
-                    </div>
-                    <ol className="list-decimal list-inside space-y-1.5 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                  <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/80 space-y-3">
+                    <label className="block space-y-1 text-xs">
+                      <span className="font-semibold text-slate-700 dark:text-slate-300">
+                        Judul Rapat Lanjutan
+                      </span>
+                      <input
+                        type="text"
+                        value={kit.followUpTitle}
+                        onChange={(e) =>
+                          updateContent({
+                            notulisKit: { ...kit, followUpTitle: e.target.value },
+                          })
+                        }
+                        className="w-full px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    </label>
+                    <ol className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                       {kit.followUpAgenda.map((ag, i) => (
-                        <li key={i}>{ag}</li>
+                        <li
+                          key={i}
+                          className="flex items-start gap-2 rounded-lg p-1.5 hover:bg-white/70 dark:hover:bg-slate-900/50"
+                        >
+                          <span className="font-semibold text-slate-500 tabular-nums mt-0.5 shrink-0">
+                            {i + 1}.
+                          </span>
+                          {editingAgendaIdx === i ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                handleCommitAgendaEdit();
+                              }}
+                              className="flex-1 flex items-center gap-1.5"
+                            >
+                              <input
+                                type="text"
+                                value={agendaDraft}
+                                onChange={(e) => setAgendaDraft(e.target.value)}
+                                autoFocus
+                                className="flex-1 px-2.5 py-1 text-xs rounded-md border border-indigo-400 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                              />
+                              <button
+                                type="submit"
+                                aria-label="Simpan agenda"
+                                className="p-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                              >
+                                <Check className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingAgendaIdx(null);
+                                  setAgendaDraft("");
+                                }}
+                                aria-label="Batal edit agenda"
+                                className="p-1 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </form>
+                          ) : (
+                            <>
+                              <span className="flex-1 pt-0.5">{ag}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingAgendaIdx(i);
+                                  setAgendaDraft(ag);
+                                }}
+                                aria-label="Edit agenda"
+                                className="p-1 rounded text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteAgendaItem(i)}
+                                aria-label="Hapus agenda"
+                                className="p-1 rounded text-slate-400 hover:text-red-500 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </>
+                          )}
+                        </li>
                       ))}
                     </ol>
+                    <form onSubmit={handleAddAgendaItem} className="flex items-center gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={newAgendaInput}
+                        onChange={(e) => setNewAgendaInput(e.target.value)}
+                        placeholder="Tambah poin agenda lanjutan..."
+                        className="flex-1 px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                      <button
+                        type="submit"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-700 text-white hover:bg-slate-800 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                        Tambah
+                      </button>
+                    </form>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
@@ -705,6 +965,15 @@ export function NotulisStudioPanel({
                   >
                     <Plus className="w-3.5 h-3.5" />
                     Simpan sebagai Catatan Baru
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTranslated(null)}
+                    aria-label="Hapus hasil terjemahan"
+                    title="Tutup & hapus hasil terjemahan"
+                    className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>

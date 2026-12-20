@@ -2,13 +2,19 @@ import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
+  Check,
   HelpCircle,
   Loader2,
   Orbit,
+  Pencil,
+  Plus,
   Sparkles,
+  Trash2,
   UserCheck,
+  X,
 } from "lucide-react";
 import type {
+  ConfirmDialogRequest,
   DecisionGraphNode,
   DecisionNodeType,
   MeetingDecisionGraph,
@@ -19,6 +25,7 @@ import { Meeting3DGraph } from "./Meeting3DGraph";
 interface MeetingIntelligence3DPanelProps {
   meeting: MeetingNoteRecord;
   onUpdateMeeting: (updated: MeetingNoteRecord) => void;
+  onRequestConfirm?: (req: ConfirmDialogRequest) => void;
 }
 
 const NODE_TYPE_META: Record<
@@ -182,13 +189,35 @@ function buildPreviewGraph(meeting: MeetingNoteRecord): MeetingDecisionGraph {
 export function MeetingIntelligence3DPanel({
   meeting,
   onUpdateMeeting,
+  onRequestConfirm,
 }: MeetingIntelligence3DPanelProps) {
   const [isScanning, setIsScanning] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedNode, setSelectedNode] = useState<DecisionGraphNode | null>(null);
 
+  const [isEditingNode, setIsEditingNode] = useState(false);
+  const [nodeLabelDraft, setNodeLabelDraft] = useState("");
+  const [nodeDetailDraft, setNodeDetailDraft] = useState("");
+  const [nodeOwnerDraft, setNodeOwnerDraft] = useState("");
+  const [nodePriorityDraft, setNodePriorityDraft] =
+    useState<DecisionGraphNode["priority"]>("Sedang");
+
+  const [editingGapIdx, setEditingGapIdx] = useState<number | null>(null);
+  const [gapTitleDraft, setGapTitleDraft] = useState("");
+  const [gapSeverityDraft, setGapSeverityDraft] = useState<"Kritis" | "Sedang" | "Rendah">("Sedang");
+  const [gapEvidenceDraft, setGapEvidenceDraft] = useState("");
+  const [gapRecDraft, setGapRecDraft] = useState("");
+
+  const [editingQuestionIdx, setEditingQuestionIdx] = useState<number | null>(null);
+  const [questionDraft, setQuestionDraft] = useState("");
+  const [newQuestionInput, setNewQuestionInput] = useState("");
+
   useEffect(() => {
     setSelectedNode(null);
+    setIsEditingNode(false);
+    setEditingGapIdx(null);
+    setEditingQuestionIdx(null);
+    setNewQuestionInput("");
     setErrorMsg(null);
   }, [meeting.id]);
 
@@ -264,6 +293,172 @@ export function MeetingIntelligence3DPanel({
     }
   };
 
+  const commitGraph = (nextGraph: MeetingDecisionGraph | undefined) => {
+    onUpdateMeeting({
+      ...meeting,
+      updatedAtIso: new Date().toISOString(),
+      content: {
+        ...meeting.content,
+        decisionGraph: nextGraph,
+      },
+    });
+  };
+
+  const handleDeleteSavedGraph = () => {
+    const execute = () => {
+      setSelectedNode(null);
+      setIsEditingNode(false);
+      setEditingGapIdx(null);
+      setEditingQuestionIdx(null);
+      commitGraph(undefined);
+    };
+    if (onRequestConfirm) {
+      onRequestConfirm({
+        title: "Hapus Peta Keputusan 3D?",
+        description:
+          "Hasil pemetaan 3D, temuan kontradiksi, dan pertanyaan strategis AI untuk rapat ini akan dihapus.",
+        confirmLabel: "Hapus Peta 3D",
+        variant: "danger",
+        onConfirm: execute,
+      });
+    } else {
+      execute();
+    }
+  };
+
+  const handleStartEditNode = (node: DecisionGraphNode) => {
+    setNodeLabelDraft(node.label);
+    setNodeDetailDraft(node.detail);
+    setNodeOwnerDraft(node.owner ?? "");
+    setNodePriorityDraft(node.priority);
+    setIsEditingNode(true);
+  };
+
+  const handleSaveNodeEdit = () => {
+    if (!selectedNode || !nodeLabelDraft.trim()) return;
+    const updatedNode: DecisionGraphNode = {
+      ...selectedNode,
+      label: nodeLabelDraft.trim(),
+      detail: nodeDetailDraft.trim() || selectedNode.detail,
+      owner: nodeOwnerDraft.trim() || undefined,
+      priority: nodePriorityDraft,
+    };
+    const nextGraph: MeetingDecisionGraph = {
+      ...activeGraph,
+      nodes: activeGraph.nodes.map((n) => (n.id === selectedNode.id ? updatedNode : n)),
+    };
+    commitGraph(nextGraph);
+    setSelectedNode(updatedNode);
+    setIsEditingNode(false);
+  };
+
+  const handleDeleteNode = (node: DecisionGraphNode) => {
+    const execute = () => {
+      const nextGraph: MeetingDecisionGraph = {
+        ...activeGraph,
+        nodes: activeGraph.nodes.filter((n) => n.id !== node.id),
+        links: activeGraph.links.filter(
+          (l) => l.source !== node.id && l.target !== node.id
+        ),
+      };
+      commitGraph(nextGraph);
+      setSelectedNode(null);
+      setIsEditingNode(false);
+    };
+    if (onRequestConfirm) {
+      onRequestConfirm({
+        title: "Hapus Simpul Peta 3D?",
+        description: `Simpul "${node.label}" dan seluruh jalur relasi yang terhubung akan dihapus.`,
+        confirmLabel: "Hapus Simpul",
+        variant: "danger",
+        onConfirm: execute,
+      });
+    } else {
+      execute();
+    }
+  };
+
+  const handleStartEditGap = (idx: number) => {
+    const g = activeGraph.contradictionsAndGaps[idx];
+    if (!g) return;
+    setEditingGapIdx(idx);
+    setGapTitleDraft(g.title);
+    setGapSeverityDraft(g.severity);
+    setGapEvidenceDraft(g.evidence);
+    setGapRecDraft(g.recommendation);
+  };
+
+  const handleSaveGapEdit = () => {
+    if (editingGapIdx === null || !gapTitleDraft.trim()) return;
+    const nextGaps = activeGraph.contradictionsAndGaps.map((g, idx) =>
+      idx === editingGapIdx
+        ? {
+            title: gapTitleDraft.trim(),
+            severity: gapSeverityDraft,
+            evidence: gapEvidenceDraft.trim(),
+            recommendation: gapRecDraft.trim(),
+          }
+        : g
+    );
+    commitGraph({ ...activeGraph, contradictionsAndGaps: nextGaps });
+    setEditingGapIdx(null);
+  };
+
+  const handleDeleteGap = (idx: number) => {
+    const target = activeGraph.contradictionsAndGaps[idx];
+    const execute = () => {
+      commitGraph({
+        ...activeGraph,
+        contradictionsAndGaps: activeGraph.contradictionsAndGaps.filter((_, i) => i !== idx),
+      });
+      if (editingGapIdx === idx) setEditingGapIdx(null);
+    };
+    if (onRequestConfirm && target) {
+      onRequestConfirm({
+        title: "Hapus Temuan Audit?",
+        description: `Temuan "${target.title}" akan dihapus dari audit rapat.`,
+        confirmLabel: "Hapus",
+        variant: "danger",
+        onConfirm: execute,
+      });
+    } else {
+      execute();
+    }
+  };
+
+  const handleAddQuestion = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newQuestionInput.trim()) return;
+    commitGraph({
+      ...activeGraph,
+      strategicQuestions: [...activeGraph.strategicQuestions, newQuestionInput.trim()],
+    });
+    setNewQuestionInput("");
+  };
+
+  const handleSaveQuestionEdit = () => {
+    if (editingQuestionIdx === null || !questionDraft.trim()) return;
+    commitGraph({
+      ...activeGraph,
+      strategicQuestions: activeGraph.strategicQuestions.map((q, idx) =>
+        idx === editingQuestionIdx ? questionDraft.trim() : q
+      ),
+    });
+    setEditingQuestionIdx(null);
+    setQuestionDraft("");
+  };
+
+  const handleDeleteQuestion = (idx: number) => {
+    commitGraph({
+      ...activeGraph,
+      strategicQuestions: activeGraph.strategicQuestions.filter((_, i) => i !== idx),
+    });
+    if (editingQuestionIdx === idx) {
+      setEditingQuestionIdx(null);
+      setQuestionDraft("");
+    }
+  };
+
   const urgencyColor =
     activeGraph.urgencyLevel === "Kritis"
       ? "text-rose-600 dark:text-rose-400"
@@ -290,24 +485,38 @@ export function MeetingIntelligence3DPanel({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void handleScanDecisionGraph()}
-            disabled={!canScan || isScanning}
-            className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-xl bg-gradient-to-r from-cyan-500 via-blue-600 to-violet-600 text-white hover:brightness-110 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
-          >
-            {isScanning ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Memindai Peta 3D...
-              </>
-            ) : (
-              <>
-                <Sparkles className="w-4 h-4" />
-                {savedGraph ? "Pindai Ulang Peta 3D AI" : "Pindai Peta Keputusan 3D AI"}
-              </>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleScanDecisionGraph()}
+              disabled={!canScan || isScanning}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-xl bg-gradient-to-r from-cyan-500 via-blue-600 to-violet-600 text-white hover:brightness-110 transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              {isScanning ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Memindai Peta 3D...
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-4 h-4" />
+                  {savedGraph ? "Pindai Ulang Peta 3D AI" : "Pindai Peta Keputusan 3D AI"}
+                </>
+              )}
+            </button>
+            {savedGraph && (
+              <button
+                type="button"
+                onClick={handleDeleteSavedGraph}
+                disabled={isScanning}
+                aria-label="Hapus peta keputusan 3D"
+                title="Hapus peta keputusan 3D tersimpan"
+                className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
             )}
-          </button>
+          </div>
         </div>
 
         {errorMsg && (
@@ -363,7 +572,10 @@ export function MeetingIntelligence3DPanel({
         graph={activeGraph}
         isPreviewMode={!savedGraph}
         selectedNodeId={selectedNode?.id ?? null}
-        onSelectNode={setSelectedNode}
+        onSelectNode={(node) => {
+          setSelectedNode(node);
+          setIsEditingNode(false);
+        }}
       />
 
       {/* Below-Viewport Inspector for Selected Node */}
@@ -372,24 +584,109 @@ export function MeetingIntelligence3DPanel({
           className={`rounded-2xl border p-5 space-y-3 ${NODE_TYPE_META[selectedNode.type].borderClass}`}
         >
           <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="space-y-0.5">
+            <div className="space-y-0.5 flex-1 min-w-[200px]">
               <p className={`text-xs font-semibold ${NODE_TYPE_META[selectedNode.type].colorClass}`}>
                 {NODE_TYPE_META[selectedNode.type].label} · Prioritas {selectedNode.priority}
               </p>
-              <h4 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                {selectedNode.label}
-              </h4>
+              {!isEditingNode && (
+                <h4 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  {selectedNode.label}
+                </h4>
+              )}
             </div>
-            {selectedNode.owner && (
-              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
-                <UserCheck className="w-3.5 h-3.5" />
-                {selectedNode.owner}
-              </div>
-            )}
+            <div className="flex items-center gap-2">
+              {!isEditingNode && selectedNode.owner && (
+                <div className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+                  <UserCheck className="w-3.5 h-3.5" />
+                  {selectedNode.owner}
+                </div>
+              )}
+              {!isEditingNode && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleStartEditNode(selectedNode)}
+                    aria-label="Edit simpul"
+                    title="Edit simpul"
+                    className="p-1.5 rounded-lg bg-white/70 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteNode(selectedNode)}
+                    aria-label="Hapus simpul"
+                    title="Hapus simpul"
+                    className="p-1.5 rounded-lg bg-white/70 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
           </div>
-          <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
-            {selectedNode.detail}
-          </p>
+
+          {isEditingNode ? (
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  value={nodeLabelDraft}
+                  onChange={(e) => setNodeLabelDraft(e.target.value)}
+                  placeholder="Label simpul..."
+                  className="sm:col-span-1 px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+                <input
+                  type="text"
+                  value={nodeOwnerDraft}
+                  onChange={(e) => setNodeOwnerDraft(e.target.value)}
+                  placeholder="PJ / Pemilik (opsional)"
+                  className="px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+                <select
+                  value={nodePriorityDraft}
+                  onChange={(e) =>
+                    setNodePriorityDraft(e.target.value as DecisionGraphNode["priority"])
+                  }
+                  className="px-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                >
+                  <option value="Tinggi">Prioritas Tinggi</option>
+                  <option value="Sedang">Prioritas Sedang</option>
+                  <option value="Rendah">Prioritas Rendah</option>
+                </select>
+              </div>
+              <textarea
+                value={nodeDetailDraft}
+                onChange={(e) => setNodeDetailDraft(e.target.value)}
+                rows={3}
+                placeholder="Detail simpul..."
+                className="w-full p-2.5 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500 resize-y"
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsEditingNode(false)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveNodeEdit}
+                  disabled={!nodeLabelDraft.trim()}
+                  className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                >
+                  <Check className="w-3 h-3" />
+                  Simpan Simpul
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
+              {selectedNode.detail}
+            </p>
+          )}
           {connectedLinks.length > 0 && (
             <div className="pt-2 border-t border-slate-200/70 dark:border-slate-700/60 space-y-1.5">
               <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
@@ -447,31 +744,107 @@ export function MeetingIntelligence3DPanel({
                   key={idx}
                   className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/70 space-y-1.5"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                      {item.title}
-                    </span>
-                    <span
-                      className={`text-[11px] font-semibold ${
-                        item.severity === "Kritis"
-                          ? "text-rose-600 dark:text-rose-400"
-                          : item.severity === "Sedang"
-                            ? "text-amber-600 dark:text-amber-400"
-                            : "text-sky-600 dark:text-sky-400"
-                      }`}
-                    >
-                      {item.severity}
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                    <span className="font-medium text-slate-700 dark:text-slate-300">
-                      Bukti:
-                    </span>{" "}
-                    {item.evidence}
-                  </p>
-                  <p className="text-xs text-emerald-700 dark:text-emerald-300 leading-relaxed">
-                    <span className="font-medium">Saran:</span> {item.recommendation}
-                  </p>
+                  {editingGapIdx === idx ? (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          type="text"
+                          value={gapTitleDraft}
+                          onChange={(e) => setGapTitleDraft(e.target.value)}
+                          placeholder="Judul temuan..."
+                          className="flex-1 min-w-[160px] px-2.5 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                        />
+                        <select
+                          value={gapSeverityDraft}
+                          onChange={(e) =>
+                            setGapSeverityDraft(
+                              e.target.value as "Kritis" | "Sedang" | "Rendah"
+                            )
+                          }
+                          className="px-2.5 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                        >
+                          <option value="Kritis">Kritis</option>
+                          <option value="Sedang">Sedang</option>
+                          <option value="Rendah">Rendah</option>
+                        </select>
+                      </div>
+                      <textarea
+                        value={gapEvidenceDraft}
+                        onChange={(e) => setGapEvidenceDraft(e.target.value)}
+                        rows={2}
+                        placeholder="Bukti..."
+                        className="w-full p-2 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 resize-y"
+                      />
+                      <textarea
+                        value={gapRecDraft}
+                        onChange={(e) => setGapRecDraft(e.target.value)}
+                        rows={2}
+                        placeholder="Saran tindak lanjut..."
+                        className="w-full p-2 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 resize-y"
+                      />
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setEditingGapIdx(null)}
+                          className="px-2.5 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 cursor-pointer"
+                        >
+                          Batal
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleSaveGapEdit}
+                          disabled={!gapTitleDraft.trim()}
+                          className="px-2.5 py-1 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                        >
+                          Simpan
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex-1">
+                          {item.title}
+                        </span>
+                        <span
+                          className={`text-[11px] font-semibold shrink-0 ${
+                            item.severity === "Kritis"
+                              ? "text-rose-600 dark:text-rose-400"
+                              : item.severity === "Sedang"
+                                ? "text-amber-600 dark:text-amber-400"
+                                : "text-sky-600 dark:text-sky-400"
+                          }`}
+                        >
+                          {item.severity}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleStartEditGap(idx)}
+                          aria-label="Edit temuan audit"
+                          className="p-1 rounded text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteGap(idx)}
+                          aria-label="Hapus temuan audit"
+                          className="p-1 rounded text-slate-400 hover:text-red-500 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                        <span className="font-medium text-slate-700 dark:text-slate-300">
+                          Bukti:
+                        </span>{" "}
+                        {item.evidence}
+                      </p>
+                      <p className="text-xs text-emerald-700 dark:text-emerald-300 leading-relaxed">
+                        <span className="font-medium">Saran:</span> {item.recommendation}
+                      </p>
+                    </>
+                  )}
                 </div>
               ))}
             </div>
@@ -499,14 +872,88 @@ export function MeetingIntelligence3DPanel({
                   key={idx}
                   className="flex items-start gap-2.5 p-3 rounded-xl bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/50"
                 >
-                  <span className="font-bold text-indigo-600 dark:text-indigo-400 tabular-nums shrink-0">
+                  <span className="font-bold text-indigo-600 dark:text-indigo-400 tabular-nums shrink-0 mt-0.5">
                     {idx + 1}.
                   </span>
-                  <span className="leading-relaxed">{q}</span>
+                  {editingQuestionIdx === idx ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleSaveQuestionEdit();
+                      }}
+                      className="flex-1 flex items-center gap-1.5"
+                    >
+                      <input
+                        type="text"
+                        value={questionDraft}
+                        onChange={(e) => setQuestionDraft(e.target.value)}
+                        autoFocus
+                        className="flex-1 px-2.5 py-1 text-xs rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                      />
+                      <button
+                        type="submit"
+                        aria-label="Simpan pertanyaan"
+                        className="p-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                      >
+                        <Check className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingQuestionIdx(null);
+                          setQuestionDraft("");
+                        }}
+                        aria-label="Batal edit pertanyaan"
+                        className="p-1 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      <span className="leading-relaxed flex-1">{q}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingQuestionIdx(idx);
+                          setQuestionDraft(q);
+                        }}
+                        aria-label="Edit pertanyaan"
+                        className="p-1 rounded text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteQuestion(idx)}
+                        aria-label="Hapus pertanyaan"
+                        className="p-1 rounded text-slate-400 hover:text-red-500 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </>
+                  )}
                 </li>
               ))}
             </ol>
           )}
+
+          <form onSubmit={handleAddQuestion} className="flex items-center gap-2 pt-1">
+            <input
+              type="text"
+              value={newQuestionInput}
+              onChange={(e) => setNewQuestionInput(e.target.value)}
+              placeholder="Tambah pertanyaan strategis..."
+              className="flex-1 px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
+            >
+              <Plus className="w-3 h-3" />
+              Tambah
+            </button>
+          </form>
         </div>
       </div>
     </div>

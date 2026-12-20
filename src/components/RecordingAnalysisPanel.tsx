@@ -6,10 +6,15 @@ import {
   CheckCircle2,
   Lightbulb,
   Sparkles,
+  Trash2,
   TrendingUp,
   Upload,
 } from "lucide-react";
-import type { MeetingNoteRecord, MeetingRecordingAnalysis } from "../types/meeting";
+import type {
+  ConfirmDialogRequest,
+  MeetingNoteRecord,
+  MeetingRecordingAnalysis,
+} from "../types/meeting";
 
 export interface CapturedAudioPayload {
   base64: string;
@@ -22,6 +27,8 @@ interface RecordingAnalysisPanelProps {
   capturedAudio: CapturedAudioPayload | null;
   isAnalyzing: boolean;
   onRunAnalysis: (audioOverride?: CapturedAudioPayload | null) => Promise<void>;
+  onDeleteAnalysis?: () => void;
+  onRequestConfirm?: (req: ConfirmDialogRequest) => void;
 }
 
 const TOPIC_BAR_GRADIENTS = [
@@ -122,6 +129,8 @@ export function RecordingAnalysisPanel({
   capturedAudio,
   isAnalyzing,
   onRunAnalysis,
+  onDeleteAnalysis,
+  onRequestConfirm,
 }: RecordingAnalysisPanelProps) {
   const audioInputRef = useRef<HTMLInputElement | null>(null);
   const analysis: MeetingRecordingAnalysis | undefined = meeting.content.analysis;
@@ -203,6 +212,32 @@ export function RecordingAnalysisPanel({
                 ? "Evaluasi Ulang"
                 : "Analisa Rekaman Sekarang"}
             </button>
+
+            {analysis && onDeleteAnalysis && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (onRequestConfirm) {
+                    onRequestConfirm({
+                      title: "Hapus Hasil Analisa Rekaman?",
+                      description:
+                        "Skor efektivitas, peta topik, dan saran perbaikan AI untuk rapat ini akan dihapus.",
+                      confirmLabel: "Hapus Analisa",
+                      variant: "danger",
+                      onConfirm: onDeleteAnalysis,
+                    });
+                  } else {
+                    onDeleteAnalysis();
+                  }
+                }}
+                disabled={isAnalyzing}
+                aria-label="Hapus hasil analisa rekaman"
+                title="Hapus hasil analisa"
+                className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </div>
       </div>

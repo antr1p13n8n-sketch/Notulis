@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { BellRing, Compass, MapPin, Plus, Trash2 } from "lucide-react";
+import { BellRing, Check, Compass, MapPin, Pencil, Plus, Trash2, X } from "lucide-react";
 import type { ConfirmDialogRequest, LocationReminderItem, MeetingNoteRecord } from "../types/meeting";
 
 interface LocationRemindersPanelProps {
@@ -9,6 +9,16 @@ interface LocationRemindersPanelProps {
   geoError: string | null;
   onCaptureCurrentLocation: () => Promise<{ latitude: number; longitude: number } | null>;
   onCreateReminder: (input: {
+    title: string;
+    locationName: string;
+    meetingId?: string;
+    latitude: number;
+    longitude: number;
+    radiusMeters: number;
+    triggerOn: "arrive" | "leave";
+  }) => Promise<void>;
+  onUpdateReminder: (input: {
+    id: string;
     title: string;
     locationName: string;
     meetingId?: string;
@@ -47,11 +57,13 @@ export function LocationRemindersPanel({
   geoError,
   onCaptureCurrentLocation,
   onCreateReminder,
+  onUpdateReminder,
   onToggleReminder,
   onDeleteReminder,
   onTestTrigger,
   onRequestConfirm,
 }: LocationRemindersPanelProps) {
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [locationName, setLocationName] = useState("");
   const [latitude, setLatitude] = useState<string>("-6.200000");
@@ -60,6 +72,26 @@ export function LocationRemindersPanel({
   const [triggerOn, setTriggerOn] = useState<"arrive" | "leave">("arrive");
   const [meetingId, setMeetingId] = useState<string>("");
   const [isLocating, setIsLocating] = useState(false);
+
+  const resetForm = () => {
+    setEditingId(null);
+    setTitle("");
+    setLocationName("");
+    setMeetingId("");
+    setRadiusMeters(200);
+    setTriggerOn("arrive");
+  };
+
+  const handleStartEdit = (rem: LocationReminderItem) => {
+    setEditingId(rem.id);
+    setTitle(rem.title);
+    setLocationName(rem.locationName);
+    setLatitude(String(rem.latitude));
+    setLongitude(String(rem.longitude));
+    setRadiusMeters(rem.radiusMeters);
+    setTriggerOn(rem.triggerOn);
+    setMeetingId(rem.meetingId ?? "");
+  };
 
   const handleUseCurrentGps = async () => {
     setIsLocating(true);
@@ -85,7 +117,7 @@ export function LocationRemindersPanel({
       return;
     }
 
-    await onCreateReminder({
+    const payload = {
       title: title.trim(),
       locationName: locationName.trim(),
       meetingId: meetingId || undefined,
@@ -93,11 +125,15 @@ export function LocationRemindersPanel({
       longitude: Math.max(-180, Math.min(180, lngNum)),
       radiusMeters,
       triggerOn,
-    });
+    };
 
-    setTitle("");
-    setLocationName("");
-    setMeetingId("");
+    if (editingId) {
+      await onUpdateReminder({ id: editingId, ...payload });
+    } else {
+      await onCreateReminder(payload);
+    }
+
+    resetForm();
   };
 
   return (
@@ -168,7 +204,11 @@ export function LocationRemindersPanel({
               return (
                 <div
                   key={rem.id}
-                  className="px-5 py-4 flex flex-wrap items-center justify-between gap-4"
+                  className={`px-5 py-4 flex flex-wrap items-center justify-between gap-4 transition-colors ${
+                    editingId === rem.id
+                      ? "bg-amber-50/70 dark:bg-amber-950/25"
+                      : ""
+                  }`}
                 >
                   <div className="space-y-1 min-w-0 flex-1">
                     <div className="flex items-center gap-2">
@@ -222,13 +262,26 @@ export function LocationRemindersPanel({
 
                     <button
                       type="button"
+                      onClick={() => handleStartEdit(rem)}
+                      aria-label="Edit pengingat lokasi"
+                      title="Edit pengingat lokasi"
+                      className="p-2 rounded-lg text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 transition-colors cursor-pointer"
+                    >
+                      <Pencil className="w-4 h-4" />
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() =>
                         onRequestConfirm({
                           title: "Hapus Pengingat Lokasi?",
                           description: `Pengingat "${rem.title}" di ${rem.locationName} akan dihapus permanen.`,
                           confirmLabel: "Hapus",
                           variant: "danger",
-                          onConfirm: () => onDeleteReminder(rem.id),
+                          onConfirm: async () => {
+                            await onDeleteReminder(rem.id);
+                            if (editingId === rem.id) resetForm();
+                          },
                         })
                       }
                       aria-label="Hapus pengingat lokasi"
@@ -245,11 +298,27 @@ export function LocationRemindersPanel({
 
         <form
           onSubmit={handleSubmit}
-          className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 space-y-4 h-fit"
+          className={`bg-white dark:bg-slate-900 border rounded-2xl p-5 space-y-4 h-fit ${
+            editingId
+              ? "border-amber-300 dark:border-amber-700"
+              : "border-slate-200/90 dark:border-slate-800"
+          }`}
         >
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Buat Pengingat Lokasi Baru
-          </h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {editingId ? "Edit Pengingat Lokasi" : "Buat Pengingat Lokasi Baru"}
+            </h3>
+            {editingId && (
+              <button
+                type="button"
+                onClick={resetForm}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                Batal
+              </button>
+            )}
+          </div>
 
           <div className="space-y-3">
             <div>
@@ -367,13 +436,28 @@ export function LocationRemindersPanel({
             )}
           </div>
 
-          <button
-            type="submit"
-            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-semibold rounded-xl bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500 text-white hover:brightness-110 transition-all cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            Simpan Pengingat Lokasi
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="submit"
+              className={`flex-1 inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-semibold rounded-xl text-white hover:brightness-110 transition-all cursor-pointer ${
+                editingId
+                  ? "bg-gradient-to-r from-emerald-600 to-teal-600"
+                  : "bg-gradient-to-r from-amber-500 via-orange-500 to-rose-500"
+              }`}
+            >
+              {editingId ? <Check className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
+              {editingId ? "Simpan Perubahan" : "Simpan Pengingat Lokasi"}
+            </button>
+            {editingId && (
+              <button
+                type="button"
+                onClick={resetForm}
+                className="px-3 py-2 text-sm font-medium rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Batal
+              </button>
+            )}
+          </div>
         </form>
       </div>
     </div>

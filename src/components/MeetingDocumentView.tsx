@@ -3,6 +3,7 @@ import {
   AudioLines,
   Bot,
   CalendarPlus,
+  Check,
   CheckSquare,
   ChevronDown,
   ChevronUp,
@@ -13,6 +14,7 @@ import {
   FileText,
   MessageSquareText,
   Orbit,
+  Pencil,
   Plus,
   Search,
   Sparkles,
@@ -150,6 +152,24 @@ export function MeetingDocumentView({
   const [isGeneratingBriefing, setIsGeneratingBriefing] = useState(false);
   const [briefingAudioUrl, setBriefingAudioUrl] = useState<string | null>(null);
   const [newTaskText, setNewTaskText] = useState("");
+  const [newTaskAssignee, setNewTaskAssignee] = useState("");
+  const [newTaskDueDate, setNewTaskDueDate] = useState("");
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
+  const [taskTextDraft, setTaskTextDraft] = useState("");
+  const [taskAssigneeDraft, setTaskAssigneeDraft] = useState("");
+  const [taskDueDateDraft, setTaskDueDateDraft] = useState("");
+
+  const [isEditingSummary, setIsEditingSummary] = useState(false);
+  const [summaryDraft, setSummaryDraft] = useState("");
+
+  const [editingKeyPointIdx, setEditingKeyPointIdx] = useState<number | null>(null);
+  const [keyPointDraft, setKeyPointDraft] = useState("");
+  const [newKeyPointText, setNewKeyPointText] = useState("");
+
+  const [editingDecisionIdx, setEditingDecisionIdx] = useState<number | null>(null);
+  const [decisionDraft, setDecisionDraft] = useState("");
+  const [newDecisionText, setNewDecisionText] = useState("");
+
   const [exportedDocUrl, setExportedDocUrl] = useState<string | null>(null);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
 
@@ -177,6 +197,15 @@ export function MeetingDocumentView({
     setAutoPipelineMessage(null);
     setCapturedAudio(recoveredAudio?.payload ?? null);
     setBriefingAudioUrl(null);
+    setIsEditingSummary(false);
+    setSummaryDraft("");
+    setEditingKeyPointIdx(null);
+    setKeyPointDraft("");
+    setNewKeyPointText("");
+    setEditingDecisionIdx(null);
+    setDecisionDraft("");
+    setNewDecisionText("");
+    setEditingTaskId(null);
     setTranscriptViewMode(
       parseSpeakerTurns(meeting.content.transcript).hasDetectedSpeakers ? "dialog" : "edit"
     );
@@ -265,12 +294,141 @@ export function MeetingDocumentView({
     const item: MeetingActionItem = {
       id: crypto.randomUUID(),
       task: newTaskText.trim(),
-      assignee: "Tim",
-      dueDate: "-",
+      assignee: newTaskAssignee.trim() || "Tim",
+      dueDate: newTaskDueDate.trim() || "-",
       completed: false,
     };
     updateContent({ actionItems: [...meeting.content.actionItems, item] });
     setNewTaskText("");
+    setNewTaskAssignee("");
+    setNewTaskDueDate("");
+  };
+
+  const handleStartEditTask = (item: MeetingActionItem) => {
+    setEditingTaskId(item.id);
+    setTaskTextDraft(item.task);
+    setTaskAssigneeDraft(item.assignee);
+    setTaskDueDateDraft(item.dueDate);
+  };
+
+  const handleSaveTaskEdit = () => {
+    if (!editingTaskId || !taskTextDraft.trim()) return;
+    const nextTasks = meeting.content.actionItems.map((item) =>
+      item.id === editingTaskId
+        ? {
+            ...item,
+            task: taskTextDraft.trim(),
+            assignee: taskAssigneeDraft.trim() || "Tim",
+            dueDate: taskDueDateDraft.trim() || "-",
+          }
+        : item
+    );
+    updateContent({ actionItems: nextTasks });
+    setEditingTaskId(null);
+  };
+
+  const handleDeleteTask = (item: MeetingActionItem) => {
+    onRequestConfirm({
+      title: "Hapus Tugas Tindak Lanjut?",
+      description: `Tugas "${item.task}" akan dihapus dari daftar tindak lanjut.`,
+      confirmLabel: "Hapus",
+      variant: "danger",
+      onConfirm: () => {
+        updateContent({
+          actionItems: meeting.content.actionItems.filter((t) => t.id !== item.id),
+        });
+        if (editingTaskId === item.id) setEditingTaskId(null);
+      },
+    });
+  };
+
+  const handleSaveSummary = () => {
+    updateContent({ summary: summaryDraft.trim() });
+    setIsEditingSummary(false);
+  };
+
+  const handleClearSummary = () => {
+    onRequestConfirm({
+      title: "Hapus Ringkasan AI?",
+      description: "Isi ringkasan rapat ini akan dikosongkan. Anda bisa membuatnya ulang kapan saja.",
+      confirmLabel: "Hapus Ringkasan",
+      variant: "danger",
+      onConfirm: () => {
+        updateContent({ summary: "" });
+        setIsEditingSummary(false);
+        setSummaryDraft("");
+      },
+    });
+  };
+
+  const handleAddKeyPoint = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newKeyPointText.trim()) return;
+    updateContent({
+      keyPoints: [...meeting.content.keyPoints, newKeyPointText.trim()],
+    });
+    setNewKeyPointText("");
+  };
+
+  const handleSaveKeyPointEdit = () => {
+    if (editingKeyPointIdx === null || !keyPointDraft.trim()) return;
+    updateContent({
+      keyPoints: meeting.content.keyPoints.map((pt, i) =>
+        i === editingKeyPointIdx ? keyPointDraft.trim() : pt
+      ),
+    });
+    setEditingKeyPointIdx(null);
+    setKeyPointDraft("");
+  };
+
+  const handleDeleteKeyPoint = (idx: number) => {
+    updateContent({
+      keyPoints: meeting.content.keyPoints.filter((_, i) => i !== idx),
+    });
+    if (editingKeyPointIdx === idx) {
+      setEditingKeyPointIdx(null);
+      setKeyPointDraft("");
+    }
+  };
+
+  const handleAddDecision = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newDecisionText.trim()) return;
+    updateContent({
+      decisions: [...meeting.content.decisions, newDecisionText.trim()],
+    });
+    setNewDecisionText("");
+  };
+
+  const handleSaveDecisionEdit = () => {
+    if (editingDecisionIdx === null || !decisionDraft.trim()) return;
+    updateContent({
+      decisions: meeting.content.decisions.map((dec, i) =>
+        i === editingDecisionIdx ? decisionDraft.trim() : dec
+      ),
+    });
+    setEditingDecisionIdx(null);
+    setDecisionDraft("");
+  };
+
+  const handleDeleteDecision = (idx: number) => {
+    updateContent({
+      decisions: meeting.content.decisions.filter((_, i) => i !== idx),
+    });
+    if (editingDecisionIdx === idx) {
+      setEditingDecisionIdx(null);
+      setDecisionDraft("");
+    }
+  };
+
+  const handleClearTranscript = () => {
+    onRequestConfirm({
+      title: "Kosongkan Seluruh Transkrip?",
+      description: "Semua teks transkrip suara dan dialog percakapan pada catatan ini akan dihapus.",
+      confirmLabel: "Kosongkan Transkrip",
+      variant: "danger",
+      onConfirm: () => updateContent({ transcript: "" }),
+    });
   };
 
   const handleRefineTranscript = async () => {
@@ -821,12 +979,14 @@ export function MeetingDocumentView({
         <MeetingIntelligence3DPanel
           meeting={meeting}
           onUpdateMeeting={onUpdateMeeting}
+          onRequestConfirm={onRequestConfirm}
         />
       ) : docTab === "studio" ? (
         <NotulisStudioPanel
           meeting={meeting}
           onUpdateMeeting={onUpdateMeeting}
           onCreateFollowUpMeeting={onCreateFollowUpMeeting}
+          onRequestConfirm={onRequestConfirm}
         />
       ) : docTab === "analysis" ? (
         <RecordingAnalysisPanel
@@ -836,6 +996,8 @@ export function MeetingDocumentView({
           onRunAnalysis={(audioOverride) =>
             onAnalyzeRecording(meeting, audioOverride ?? capturedAudio)
           }
+          onDeleteAnalysis={() => updateContent({ analysis: undefined })}
+          onRequestConfirm={onRequestConfirm}
         />
       ) : docTab === "copilot" ? (
         <MeetingCopilotPanel meeting={meeting} />
@@ -849,8 +1011,8 @@ export function MeetingDocumentView({
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Ringkasan Otomatis AI
               </h3>
-              <div className="flex items-center gap-2">
-                {meeting.content.summary && (
+              <div className="flex items-center gap-1.5">
+                {meeting.content.summary && !isEditingSummary && (
                   <button
                     type="button"
                     onClick={() => void handlePlayVoiceBriefing()}
@@ -858,7 +1020,32 @@ export function MeetingDocumentView({
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                   >
                     <Volume2 className="w-3.5 h-3.5" />
-                    {isGeneratingBriefing ? "Menyiapkan Suara..." : "Briefing Suara AI"}
+                    {isGeneratingBriefing ? "Menyiapkan..." : "Briefing Suara"}
+                  </button>
+                )}
+                {!isEditingSummary && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSummaryDraft(meeting.content.summary);
+                      setIsEditingSummary(true);
+                    }}
+                    aria-label="Edit ringkasan"
+                    title={meeting.content.summary ? "Edit ringkasan" : "Tulis ringkasan manual"}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 transition-colors cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                {meeting.content.summary && !isEditingSummary && (
+                  <button
+                    type="button"
+                    onClick={handleClearSummary}
+                    aria-label="Hapus ringkasan"
+                    title="Hapus ringkasan"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 )}
               </div>
@@ -870,7 +1057,39 @@ export function MeetingDocumentView({
               </div>
             )}
 
-            {meeting.content.summary ? (
+            {isEditingSummary ? (
+              <div className="space-y-2">
+                <textarea
+                  value={summaryDraft}
+                  onChange={(e) => setSummaryDraft(e.target.value)}
+                  rows={5}
+                  autoFocus
+                  placeholder="Tulis atau edit ringkasan rapat..."
+                  className="w-full p-3 text-sm leading-relaxed rounded-xl border border-sky-300 dark:border-sky-700 bg-slate-50/70 dark:bg-slate-800/60 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500/40 resize-y"
+                />
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsEditingSummary(false);
+                      setSummaryDraft("");
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveSummary}
+                    className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                  >
+                    <Check className="w-3 h-3" />
+                    Simpan
+                  </button>
+                </div>
+              </div>
+            ) : meeting.content.summary ? (
               <p className="text-sm text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-wrap">
                 <HighlightedText
                   text={meeting.content.summary}
@@ -887,39 +1106,197 @@ export function MeetingDocumentView({
                 </p>
                 <p>1. Tekan tombol biru &ldquo;Rekam Suara Real-Time&rdquo; di atas atau tempel teks rapat.</p>
                 <p>2. Suara Anda akan diubah menjadi transkrip otomatis dalam bahasa pilihan Anda.</p>
-                <p>3. Klik &ldquo;Ringkas AI&rdquo; untuk intisari otomatis atau gunakan &ldquo;Asisten AI Copilot&rdquo; untuk tanya-jawab.</p>
+                <p>3. Klik &ldquo;Ringkas AI&rdquo; untuk intisari otomatis atau gunakan ikon pensil untuk menulis manual.</p>
               </div>
             )}
 
-            {meeting.content.keyPoints.length > 0 && (
-              <div className="space-y-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-                <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  Poin Pembahasan Utama
-                </h4>
-                <ul className="space-y-1.5 text-sm text-slate-600 dark:text-slate-300 list-disc pl-4">
+            <div className="space-y-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                Poin Pembahasan Utama
+              </h4>
+              {meeting.content.keyPoints.length > 0 && (
+                <ul className="space-y-1.5 text-sm text-slate-600 dark:text-slate-300">
                   {meeting.content.keyPoints.map((pt, idx) => (
-                    <li key={idx} className="leading-relaxed">
-                      {pt}
+                    <li
+                      key={idx}
+                      className="group flex items-start gap-2 rounded-lg px-1.5 py-1 hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                    >
+                      <span className="text-sky-500 font-bold mt-0.5 shrink-0">•</span>
+                      {editingKeyPointIdx === idx ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            handleSaveKeyPointEdit();
+                          }}
+                          className="flex-1 flex items-center gap-1.5"
+                        >
+                          <input
+                            type="text"
+                            value={keyPointDraft}
+                            onChange={(e) => setKeyPointDraft(e.target.value)}
+                            autoFocus
+                            className="flex-1 px-2.5 py-1 text-xs rounded-lg border border-sky-400 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                          />
+                          <button
+                            type="submit"
+                            aria-label="Simpan poin"
+                            className="p-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                          >
+                            <Check className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingKeyPointIdx(null);
+                              setKeyPointDraft("");
+                            }}
+                            aria-label="Batal edit poin"
+                            className="p-1 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </form>
+                      ) : (
+                        <>
+                          <span className="flex-1 leading-relaxed">{pt}</span>
+                          <div className="flex items-center gap-0.5 opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingKeyPointIdx(idx);
+                                setKeyPointDraft(pt);
+                              }}
+                              aria-label="Edit poin pembahasan"
+                              className="p-1 rounded text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteKeyPoint(idx)}
+                              aria-label="Hapus poin pembahasan"
+                              className="p-1 rounded text-slate-400 hover:text-red-500 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </>
+                      )}
                     </li>
                   ))}
                 </ul>
-              </div>
-            )}
+              )}
+              <form onSubmit={handleAddKeyPoint} className="flex items-center gap-2 pt-0.5">
+                <input
+                  type="text"
+                  value={newKeyPointText}
+                  onChange={(e) => setNewKeyPointText(e.target.value)}
+                  placeholder="Tambah poin pembahasan..."
+                  className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+                <button
+                  type="submit"
+                  aria-label="Tambah poin pembahasan"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </form>
+            </div>
 
-            {meeting.content.decisions.length > 0 && (
-              <div className="space-y-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-                <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  Keputusan Disepakati
-                </h4>
-                <ul className="space-y-1.5 text-sm text-slate-600 dark:text-slate-300 list-disc pl-4">
+            <div className="space-y-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                Keputusan Disepakati
+              </h4>
+              {meeting.content.decisions.length > 0 && (
+                <ul className="space-y-1.5 text-sm text-slate-600 dark:text-slate-300">
                   {meeting.content.decisions.map((dec, idx) => (
-                    <li key={idx} className="leading-relaxed">
-                      {dec}
+                    <li
+                      key={idx}
+                      className="group flex items-start gap-2 rounded-lg px-1.5 py-1 hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                    >
+                      <span className="text-emerald-500 font-bold mt-0.5 shrink-0">•</span>
+                      {editingDecisionIdx === idx ? (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            handleSaveDecisionEdit();
+                          }}
+                          className="flex-1 flex items-center gap-1.5"
+                        >
+                          <input
+                            type="text"
+                            value={decisionDraft}
+                            onChange={(e) => setDecisionDraft(e.target.value)}
+                            autoFocus
+                            className="flex-1 px-2.5 py-1 text-xs rounded-lg border border-emerald-400 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                          />
+                          <button
+                            type="submit"
+                            aria-label="Simpan keputusan"
+                            className="p-1 rounded bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                          >
+                            <Check className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingDecisionIdx(null);
+                              setDecisionDraft("");
+                            }}
+                            aria-label="Batal edit keputusan"
+                            className="p-1 rounded bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </form>
+                      ) : (
+                        <>
+                          <span className="flex-1 leading-relaxed">{dec}</span>
+                          <div className="flex items-center gap-0.5 opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingDecisionIdx(idx);
+                                setDecisionDraft(dec);
+                              }}
+                              aria-label="Edit keputusan"
+                              className="p-1 rounded text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteDecision(idx)}
+                              aria-label="Hapus keputusan"
+                              className="p-1 rounded text-slate-400 hover:text-red-500 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </>
+                      )}
                     </li>
                   ))}
                 </ul>
-              </div>
-            )}
+              )}
+              <form onSubmit={handleAddDecision} className="flex items-center gap-2 pt-0.5">
+                <input
+                  type="text"
+                  value={newDecisionText}
+                  onChange={(e) => setNewDecisionText(e.target.value)}
+                  placeholder="Tambah keputusan disepakati..."
+                  className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+                <button
+                  type="submit"
+                  aria-label="Tambah keputusan"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </form>
+            </div>
           </div>
 
           {/* Action Items */}
@@ -935,51 +1312,146 @@ export function MeetingDocumentView({
             </div>
 
             <div className="space-y-2">
-              {meeting.content.actionItems.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => handleToggleTask(item.id)}
-                  className="w-full text-left flex items-start gap-2.5 p-2.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
-                >
-                  {item.completed ? (
-                    <CheckSquare className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                  ) : (
-                    <Square className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <p
-                      className={`text-sm leading-snug ${
-                        item.completed
-                          ? "line-through text-slate-400 dark:text-slate-500"
-                          : "text-slate-800 dark:text-slate-200"
-                      }`}
-                    >
-                      {item.task}
-                    </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                      PJ: {item.assignee} · Target: {item.dueDate}
-                    </p>
+              {meeting.content.actionItems.map((item) =>
+                editingTaskId === item.id ? (
+                  <div
+                    key={item.id}
+                    className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-sky-300 dark:border-sky-700 space-y-2"
+                  >
+                    <input
+                      type="text"
+                      value={taskTextDraft}
+                      onChange={(e) => setTaskTextDraft(e.target.value)}
+                      autoFocus
+                      placeholder="Deskripsi tugas..."
+                      className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={taskAssigneeDraft}
+                        onChange={(e) => setTaskAssigneeDraft(e.target.value)}
+                        placeholder="Penanggung jawab (PJ)"
+                        className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                      />
+                      <input
+                        type="text"
+                        value={taskDueDateDraft}
+                        onChange={(e) => setTaskDueDateDraft(e.target.value)}
+                        placeholder="Target tanggal"
+                        className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setEditingTaskId(null)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSaveTaskEdit}
+                        disabled={!taskTextDraft.trim()}
+                        className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                      >
+                        <Check className="w-3 h-3" />
+                        Simpan
+                      </button>
+                    </div>
                   </div>
-                </button>
-              ))}
+                ) : (
+                  <div
+                    key={item.id}
+                    className="group flex items-start gap-2 p-2.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleToggleTask(item.id)}
+                      className="flex-1 text-left flex items-start gap-2.5 min-w-0 cursor-pointer"
+                    >
+                      {item.completed ? (
+                        <CheckSquare className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                      ) : (
+                        <Square className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p
+                          className={`text-sm leading-snug ${
+                            item.completed
+                              ? "line-through text-slate-400 dark:text-slate-500"
+                              : "text-slate-800 dark:text-slate-200"
+                          }`}
+                        >
+                          {item.task}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                          PJ: {item.assignee} · Target: {item.dueDate}
+                        </p>
+                      </div>
+                    </button>
+                    <div className="flex items-center gap-0.5 opacity-75 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleStartEditTask(item)}
+                        aria-label="Edit tugas"
+                        title="Edit tugas"
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/40 cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteTask(item)}
+                        aria-label="Hapus tugas"
+                        title="Hapus tugas"
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )
+              )}
             </div>
 
-            <form onSubmit={handleAddTask} className="flex items-center gap-2 pt-1">
-              <input
-                type="text"
-                value={newTaskText}
-                onChange={(e) => setNewTaskText(e.target.value)}
-                placeholder="Tambah tugas tindak lanjut..."
-                className="flex-1 px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
-              />
-              <button
-                type="submit"
-                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-700 text-white hover:bg-slate-800 dark:hover:bg-slate-600 transition-colors cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                Tambah
-              </button>
+            <form onSubmit={handleAddTask} className="space-y-2 pt-1">
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={newTaskText}
+                  onChange={(e) => setNewTaskText(e.target.value)}
+                  placeholder="Tambah tugas tindak lanjut..."
+                  className="flex-1 px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-700 text-white hover:bg-slate-800 dark:hover:bg-slate-600 transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Tambah
+                </button>
+              </div>
+              {newTaskText.trim() && (
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={newTaskAssignee}
+                    onChange={(e) => setNewTaskAssignee(e.target.value)}
+                    placeholder="PJ (opsional, default: Tim)"
+                    className="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-900 dark:text-slate-100"
+                  />
+                  <input
+                    type="text"
+                    value={newTaskDueDate}
+                    onChange={(e) => setNewTaskDueDate(e.target.value)}
+                    placeholder="Target (opsional)"
+                    className="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              )}
             </form>
           </div>
         </div>
@@ -1027,6 +1499,17 @@ export function MeetingDocumentView({
                     Edit Teks
                   </button>
                 </div>
+                {meeting.content.transcript.trim() && (
+                  <button
+                    type="button"
+                    onClick={handleClearTranscript}
+                    aria-label="Kosongkan transkrip"
+                    title="Kosongkan seluruh transkrip"
+                    className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1046,6 +1529,10 @@ export function MeetingDocumentView({
                 isRefining={isRefiningTranscript}
                 onRefineSpeakers={handleRefineTranscript}
                 onRenameSpeaker={handleRenameSpeaker}
+                onChangeTranscript={(nextTranscript) =>
+                  updateContent({ transcript: nextTranscript })
+                }
+                onRequestConfirm={onRequestConfirm}
               />
             ) : (
               <textarea
@@ -1059,9 +1546,30 @@ export function MeetingDocumentView({
           </div>
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 space-y-2.5">
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Catatan Pribadi Tambahan
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Catatan Pribadi Tambahan
+              </h3>
+              {meeting.content.personalNotes.trim() && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onRequestConfirm({
+                      title: "Hapus Catatan Pribadi?",
+                      description: "Seluruh isi catatan pribadi tambahan akan dikosongkan.",
+                      confirmLabel: "Kosongkan",
+                      variant: "danger",
+                      onConfirm: () => updateContent({ personalNotes: "" }),
+                    })
+                  }
+                  aria-label="Hapus catatan pribadi"
+                  title="Kosongkan catatan pribadi"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
             <textarea
               value={meeting.content.personalNotes}
               onChange={(e) => updateContent({ personalNotes: e.target.value })}
