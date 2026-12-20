@@ -16,10 +16,21 @@ import type {
   MeetingRecordingAnalysis,
 } from "../types/meeting";
 
+import {
+  MAX_DIRECT_AUDIO_BYTES,
+  blobToBase64,
+  formatBytes,
+  saveLocalRecording,
+} from "../lib/localAudioStore";
+import { extractBaseMimeType } from "../lib/safeFetchJson";
+
 export interface CapturedAudioPayload {
-  base64: string;
+  base64?: string;
+  blob?: Blob;
   mimeType: string;
   fileName?: string;
+  sizeBytes?: number;
+  isLocalOnly?: boolean;
 }
 
 interface RecordingAnalysisPanelProps {
@@ -141,21 +152,33 @@ export function RecordingAnalysisPanel({
     if (!file) return;
     e.target.value = "";
 
-    const reader = new FileReader();
-    const base64: string = await new Promise((resolve, reject) => {
-      reader.onload = () => {
-        const res = String(reader.result || "");
-        const idx = res.indexOf(",");
-        resolve(idx >= 0 ? res.slice(idx + 1) : res);
-      };
-      reader.onerror = () => reject(new Error("Gagal membaca berkas rekaman."));
-      reader.readAsDataURL(file);
+    const mimeType = extractBaseMimeType(file.type || "audio/mp3");
+    await saveLocalRecording({
+      meetingId: meeting.id,
+      blob: file,
+      mimeType,
+      fileName: file.name,
+      sizeBytes: file.size,
+      durationSeconds: meeting.durationSeconds,
+      savedAtIso: new Date().toISOString(),
     });
+
+    let base64: string | undefined;
+    if (file.size <= MAX_DIRECT_AUDIO_BYTES) {
+      try {
+        base64 = await blobToBase64(file);
+      } catch {
+        base64 = undefined;
+      }
+    }
 
     await onRunAnalysis({
       base64,
-      mimeType: file.type || "audio/mp3",
+      blob: file,
+      mimeType,
       fileName: file.name,
+      sizeBytes: file.size,
+      isLocalOnly: true,
     });
   };
 
@@ -175,8 +198,10 @@ export function RecordingAnalysisPanel({
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
                 {capturedAudio
-                  ? `Sumber siap: Audio rekaman (${capturedAudio.fileName || "rekaman sesi ini"}) & transkrip akan dievaluasi AI.`
-                  : "AI menilai kejelasan komunikasi, distribusi topik, sentimen, hambatan, serta saran perbaikan dari rekaman dan transkrip."}
+                  ? `Sumber tersimpan lokal di perangkat: ${capturedAudio.fileName || "rekaman sesi ini"}${
+                      capturedAudio.sizeBytes ? ` (${formatBytes(capturedAudio.sizeBytes)})` : ""
+                    }. File besar otomatis dipecah saat diproses AI.`
+                  : "AI menilai kejelasan komunikasi, distribusi topik, sentimen, hambatan, serta saran perbaikan dari rekaman lokal dan transkrip."}
               </p>
             </div>
           </div>

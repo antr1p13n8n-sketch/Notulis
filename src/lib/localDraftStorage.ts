@@ -1,5 +1,6 @@
 import type { MeetingDecryptedContent } from "../types/meeting";
 import type { CapturedAudioPayload } from "../components/RecordingAnalysisPanel";
+import { MAX_DIRECT_AUDIO_BYTES, blobToBase64, buildRecordingFileName } from "./localAudioStore";
 
 const DRAFT_DB_NAME = "notulis-local-drafts-db";
 const DRAFT_DB_VERSION = 1;
@@ -121,9 +122,9 @@ export async function appendDraftAudioChunk(
         const base = existing ?? fallbackMeta;
         if (!base) return;
         const prevChunks = existing?.audioChunks ?? [];
-        // Keep up to 1800 chunks (~30 minutes at 1s/chunk) to protect browser memory
+        // Keep up to 7200 chunks (~2 hours at 1s/chunk) locally in IndexedDB
         const nextChunks =
-          prevChunks.length >= 1800 ? [...prevChunks.slice(1), chunk] : [...prevChunks, chunk];
+          prevChunks.length >= 7200 ? [...prevChunks.slice(1), chunk] : [...prevChunks, chunk];
         const updated: LocalDraftSnapshot = {
           ...base,
           wasRecording: true,
@@ -235,28 +236,24 @@ export async function combineAudioChunksToPayload(
   if (combinedBlob.size === 0) return null;
 
   const objectUrl = URL.createObjectURL(combinedBlob);
-  const base64: string = await new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const res = String(reader.result || "");
-      const commaIdx = res.indexOf(",");
-      resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
-    };
-    reader.onerror = () => resolve("");
-    reader.readAsDataURL(combinedBlob);
-  });
-
-  if (!base64) {
-    URL.revokeObjectURL(objectUrl);
-    return null;
+  let base64: string | undefined;
+  if (combinedBlob.size <= MAX_DIRECT_AUDIO_BYTES) {
+    try {
+      base64 = await blobToBase64(combinedBlob);
+    } catch {
+      base64 = undefined;
+    }
   }
 
   return {
     objectUrl,
     payload: {
       base64,
+      blob: combinedBlob,
       mimeType: effectiveMime,
-      fileName: "rekaman-dipulihkan.webm",
+      fileName: buildRecordingFileName(effectiveMime, "rekaman-dipulihkan.webm"),
+      sizeBytes: combinedBlob.size,
+      isLocalOnly: true,
     },
   };
 }

@@ -94,6 +94,13 @@ import {
   type LocalDraftSnapshot,
 } from "./lib/localDraftStorage";
 import {
+  MAX_DIRECT_AUDIO_BYTES,
+  blobToBase64,
+  deleteLocalRecording,
+  getLocalRecording,
+  transcribeBlobInChunks,
+} from "./lib/localAudioStore";
+import {
   registerPeriodicBackgroundSync,
   releaseScreenWakeLock,
   requestScreenWakeLock,
@@ -1288,6 +1295,7 @@ export default function App() {
       saveDebounceRef.current = null;
     }
     void deleteLocalDraft(meetingId);
+    void deleteLocalRecording(meetingId);
     setRecoverableDrafts((prev) => prev.filter((d) => d.meetingId !== meetingId));
     setMeetings((prev) => {
       const next = prev.filter((m) => m.id !== meetingId);
@@ -1468,17 +1476,65 @@ export default function App() {
   ) => {
     setAnalyzingMeetingId(meeting.id);
     try {
+      let workingTranscript = meeting.content.transcript.trim();
+      let localBlob: Blob | null = audio?.blob ?? null;
+      let localMime = audio?.mimeType || "audio/webm";
+
+      if (!localBlob) {
+        const saved = await getLocalRecording(meeting.id);
+        if (saved?.blob && saved.blob.size > 0) {
+          localBlob = saved.blob;
+          localMime = saved.mimeType;
+        }
+      }
+
+      // If transcript is empty/sparse and local audio exists, transcribe locally in small safe chunks first
+      if (workingTranscript.length < 10 && localBlob && localBlob.size > 0) {
+        const chunkedText = await transcribeBlobInChunks(
+          localBlob,
+          localMime,
+          meeting.language,
+          (prog) => setSmartAlertBanner(prog.message)
+        );
+        setSmartAlertBanner(null);
+        if (chunkedText) {
+          workingTranscript = chunkedText;
+          const updatedMeeting: MeetingNoteRecord = {
+            ...meeting,
+            updatedAtIso: new Date().toISOString(),
+            content: { ...meeting.content, transcript: workingTranscript },
+          };
+          setMeetings((prev) =>
+            prev.map((m) => (m.id === meeting.id ? updatedMeeting : m))
+          );
+          if (user && e2eeKeyRef.current) {
+            void saveMeetingToCloud(updatedMeeting);
+          }
+        }
+      }
+
+      // Keep audio purely local if it exceeds safe single-request limit; analyze using transcript text instead
+      let audioBase64ToSend: string | undefined;
+      let audioMimeToSend: string | undefined;
+      if (localBlob && localBlob.size <= MAX_DIRECT_AUDIO_BYTES) {
+        audioBase64ToSend = audio?.base64 ?? (await blobToBase64(localBlob).catch(() => undefined));
+        audioMimeToSend = extractBaseMimeType(localMime);
+      } else if (!localBlob && audio?.base64 && audio.base64.length <= 3_000_000) {
+        audioBase64ToSend = audio.base64;
+        audioMimeToSend = extractBaseMimeType(audio.mimeType);
+      }
+
       const enqueueResp = await fetch("/api/background/analyze-job", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           meetingId: meeting.id,
-          transcript: meeting.content.transcript,
+          transcript: workingTranscript,
           title: meeting.content.title,
           durationSeconds: meeting.durationSeconds,
           language: meeting.language,
-          audioBase64: audio?.base64,
-          mimeType: audio?.mimeType ? extractBaseMimeType(audio.mimeType) : undefined,
+          audioBase64: audioBase64ToSend,
+          mimeType: audioMimeToSend,
         }),
       });
 

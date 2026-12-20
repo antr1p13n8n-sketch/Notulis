@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Download,
   Globe,
+  HardDrive,
   Headphones,
   Loader2,
   Mic,
@@ -10,17 +12,28 @@ import {
   RefreshCw,
   Sparkles,
   Square,
+  Trash2,
   Upload,
-  Volume2,
 } from "lucide-react";
-import { SUPPORTED_LANGUAGES } from "../types/meeting";
+import { SUPPORTED_LANGUAGES, type ConfirmDialogRequest } from "../types/meeting";
 import { releaseScreenWakeLock, requestScreenWakeLock } from "../lib/backgroundRunner";
 import { extractBaseMimeType, safeParseJsonResponse } from "../lib/safeFetchJson";
+import {
+  MAX_DIRECT_AUDIO_BYTES,
+  blobToBase64,
+  buildRecordingFileName,
+  deleteLocalRecording,
+  formatBytes,
+  getLocalRecording,
+  saveLocalRecording,
+  transcribeBlobInChunks,
+} from "../lib/localAudioStore";
 import type { CapturedAudioPayload } from "./RecordingAnalysisPanel";
 
 interface VoiceRecorderBarProps {
   meetingId?: string;
   meetingTitle?: string;
+  meetingDurationSeconds?: number;
   transcriptText?: string;
   selectedLanguage: string;
   recoveredAudioUrl?: string | null;
@@ -34,6 +47,7 @@ interface VoiceRecorderBarProps {
   onAutoSaveAudioChunk?: (chunk: Blob, mimeType: string) => void;
   onCleanRecordingStop?: () => void;
   onAutoSummarizeAfterStop?: (audio: CapturedAudioPayload | null) => void;
+  onRequestConfirm?: (req: ConfirmDialogRequest) => void;
 }
 
 type CaptureEngineMode = "idle" | "connecting" | "live" | "adaptive";
@@ -195,6 +209,7 @@ const SPECTRUM_BAR_COLORS = [
 export function VoiceRecorderBar({
   meetingId,
   meetingTitle,
+  meetingDurationSeconds = 0,
   transcriptText = "",
   selectedLanguage,
   recoveredAudioUrl,
@@ -208,6 +223,7 @@ export function VoiceRecorderBar({
   onAutoSaveAudioChunk,
   onCleanRecordingStop,
   onAutoSummarizeAfterStop,
+  onRequestConfirm,
 }: VoiceRecorderBarProps) {
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
@@ -223,12 +239,19 @@ export function VoiceRecorderBar({
     }
   });
   const [isUploadingAudio, setIsUploadingAudio] = useState(false);
+  const [uploadProgressMsg, setUploadProgressMsg] = useState<string | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [interimText, setInterimText] = useState("");
   const [statusError, setStatusError] = useState<string | null>(null);
   const [engineNotice, setEngineNotice] = useState<string | null>(null);
   const [audioLevels, setAudioLevels] = useState<number[]>(Array(16).fill(12));
   const [recordedAudioUrl, setRecordedAudioUrl] = useState<string | null>(null);
+  const [localAudioMeta, setLocalAudioMeta] = useState<{
+    fileName: string;
+    sizeBytes: number;
+    mimeType: string;
+    blob: Blob;
+  } | null>(null);
   const [liveMiniSummary, setLiveMiniSummary] = useState<LiveMiniSummary | null>(null);
   const [isUpdatingMiniSummary, setIsUpdatingMiniSummary] = useState(false);
 
@@ -260,6 +283,8 @@ export function VoiceRecorderBar({
   const selectedLangRef = useRef(selectedLanguage);
   const transcriptRef = useRef(transcriptText);
   const titleRef = useRef(meetingTitle);
+  const meetingIdRef = useRef(meetingId);
+  const durationRef = useRef(meetingDurationSeconds);
   const lastMiniSummaryLenRef = useRef(0);
   const lastMiniSummaryTimeRef = useRef(0);
   const pendingAutoSummarizeRef = useRef(false);
@@ -307,6 +332,12 @@ export function VoiceRecorderBar({
   useEffect(() => {
     titleRef.current = meetingTitle;
   }, [meetingTitle]);
+  useEffect(() => {
+    meetingIdRef.current = meetingId;
+  }, [meetingId]);
+  useEffect(() => {
+    durationRef.current = meetingDurationSeconds;
+  }, [meetingDurationSeconds]);
   useEffect(() => {
     autoSummarizeOnStopRef.current = autoSummarizeOnStop;
     try {
@@ -377,12 +408,53 @@ export function VoiceRecorderBar({
     });
   }, [isRecording, isConnecting, interimText]);
 
-  // Reset local session audio playback when switching between meetings
+  // Load locally saved IndexedDB audio recording when switching between meetings
   useEffect(() => {
+    let cancelled = false;
     setRecordedAudioUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
       return null;
     });
+    setLocalAudioMeta(null);
+    setUploadProgressMsg(null);
+
+    if (!meetingId) return;
+    void getLocalRecording(meetingId).then(async (entry) => {
+      if (cancelled || !entry?.blob || entry.blob.size === 0) return;
+      const objUrl = URL.createObjectURL(entry.blob);
+      if (cancelled) {
+        URL.revokeObjectURL(objUrl);
+        return;
+      }
+      setRecordedAudioUrl(objUrl);
+      setLocalAudioMeta({
+        fileName: entry.fileName,
+        sizeBytes: entry.blob.size,
+        mimeType: entry.mimeType,
+        blob: entry.blob,
+      });
+      let base64: string | undefined;
+      if (entry.blob.size <= MAX_DIRECT_AUDIO_BYTES) {
+        try {
+          base64 = await blobToBase64(entry.blob);
+        } catch {
+          base64 = undefined;
+        }
+      }
+      if (!cancelled) {
+        onAudioCapturedRef.current?.({
+          base64,
+          blob: entry.blob,
+          mimeType: entry.mimeType,
+          fileName: entry.fileName,
+          sizeBytes: entry.blob.size,
+          isLocalOnly: true,
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [meetingId]);
 
   const flushAdaptiveWavChunk = (forceFlush = false): Promise<void> => {
@@ -893,36 +965,59 @@ export function VoiceRecorderBar({
             const rawMime = recorder.mimeType || "audio/webm";
             const baseMime = extractBaseMimeType(rawMime);
             const blob = new Blob(recordedChunksRef.current, { type: rawMime });
-            setRecordedAudioUrl(URL.createObjectURL(blob));
-            const reader = new FileReader();
-            reader.onload = () => {
-              const res = String(reader.result || "");
-              const commaIdx = res.indexOf(",");
-              const b64 = commaIdx >= 0 ? res.slice(commaIdx + 1) : res;
-              const payload: CapturedAudioPayload | null = b64
-                ? {
-                    base64: b64,
-                    mimeType: baseMime,
-                    fileName: baseMime.includes("mp4")
-                      ? "rekaman-percakapan.m4a"
-                      : baseMime.includes("ogg")
-                        ? "rekaman-percakapan.ogg"
-                        : "rekaman-percakapan.webm",
-                  }
-                : null;
-              if (payload) {
-                onAudioCapturedRef.current?.(payload);
+            const fileName = buildRecordingFileName(baseMime);
+            const objUrl = URL.createObjectURL(blob);
+            setRecordedAudioUrl((prev) => {
+              if (prev) URL.revokeObjectURL(prev);
+              return objUrl;
+            });
+            setLocalAudioMeta({
+              fileName,
+              sizeBytes: blob.size,
+              mimeType: baseMime,
+              blob,
+            });
+
+            void (async () => {
+              const activeMeetingId = meetingIdRef.current;
+              if (activeMeetingId) {
+                await saveLocalRecording({
+                  meetingId: activeMeetingId,
+                  blob,
+                  mimeType: baseMime,
+                  fileName,
+                  sizeBytes: blob.size,
+                  durationSeconds: durationRef.current,
+                  savedAtIso: new Date().toISOString(),
+                });
               }
+
+              let smallBase64: string | undefined;
+              if (blob.size <= MAX_DIRECT_AUDIO_BYTES) {
+                try {
+                  smallBase64 = await blobToBase64(blob);
+                } catch {
+                  smallBase64 = undefined;
+                }
+              }
+
+              const payload: CapturedAudioPayload = {
+                base64: smallBase64,
+                blob,
+                mimeType: baseMime,
+                fileName,
+                sizeBytes: blob.size,
+                isLocalOnly: true,
+              };
+              onAudioCapturedRef.current?.(payload);
+
               if (triggerAuto) {
-                void (async () => {
-                  const flushP = adaptiveFlushPromiseRef.current;
-                  if (flushP) await flushP.catch(() => {});
-                  await new Promise((r) => setTimeout(r, 300));
-                  onAutoSummarizeRef.current?.(payload);
-                })();
+                const flushP = adaptiveFlushPromiseRef.current;
+                if (flushP) await flushP.catch(() => {});
+                await new Promise((r) => setTimeout(r, 300));
+                onAutoSummarizeRef.current?.(payload);
               }
-            };
-            reader.readAsDataURL(blob);
+            })();
           } else if (triggerAuto) {
             void (async () => {
               const flushP = adaptiveFlushPromiseRef.current;
@@ -1030,51 +1125,107 @@ export function VoiceRecorderBar({
     e.target.value = "";
     setStatusError(null);
     setIsUploadingAudio(true);
+    setUploadProgressMsg(`Menyimpan ${file.name} secara lokal di perangkat...`);
 
     try {
-      const reader = new FileReader();
-      const base64: string = await new Promise((resolve, reject) => {
-        reader.onload = () => {
-          const res = String(reader.result || "");
-          const commaIdx = res.indexOf(",");
-          resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
-        };
-        reader.onerror = () => reject(new Error("Gagal membaca berkas audio."));
-        reader.readAsDataURL(file);
-      });
-
       const mimeType = extractBaseMimeType(file.type || "audio/mp3");
-      onAudioCapturedRef.current?.({
-        base64,
-        mimeType,
+      const objUrl = URL.createObjectURL(file);
+      setRecordedAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return objUrl;
+      });
+      setLocalAudioMeta({
         fileName: file.name,
+        sizeBytes: file.size,
+        mimeType,
+        blob: file,
       });
 
-      const response = await fetch("/api/transcribe-audio", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          audioBase64: base64,
+      if (meetingId) {
+        await saveLocalRecording({
+          meetingId,
+          blob: file,
           mimeType,
-          language: selectedLanguage,
-        }),
-      });
-
-      const data = await safeParseJsonResponse<{ transcript?: string; error?: string }>(
-        response,
-        "Gagal mentranskripsi file audio."
-      );
-      if (!response.ok) {
-        throw new Error(data.error || "Gagal mentranskripsi file audio.");
+          fileName: file.name,
+          sizeBytes: file.size,
+          durationSeconds: meetingDurationSeconds,
+          savedAtIso: new Date().toISOString(),
+        });
       }
 
-      if (data.transcript) {
-        onAppendTranscript(data.transcript);
+      let smallBase64: string | undefined;
+      if (file.size <= MAX_DIRECT_AUDIO_BYTES) {
+        try {
+          smallBase64 = await blobToBase64(file);
+        } catch {
+          smallBase64 = undefined;
+        }
+      }
+
+      onAudioCapturedRef.current?.({
+        base64: smallBase64,
+        blob: file,
+        mimeType,
+        fileName: file.name,
+        sizeBytes: file.size,
+        isLocalOnly: true,
+      });
+
+      const transcript = await transcribeBlobInChunks(
+        file,
+        mimeType,
+        selectedLanguage,
+        (prog) => {
+          if (isMountedRef.current) setUploadProgressMsg(prog.message);
+        }
+      );
+
+      if (transcript && isMountedRef.current) {
+        onAppendTranscript(transcript);
       }
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : "Gagal memproses file audio.");
     } finally {
       setIsUploadingAudio(false);
+      setUploadProgressMsg(null);
+    }
+  };
+
+  const handleDownloadLocalAudio = () => {
+    const activeUrl = recordedAudioUrl ?? recoveredAudioUrl;
+    if (!activeUrl) return;
+    const link = document.createElement("a");
+    link.href = activeUrl;
+    link.download = localAudioMeta?.fileName || "rekaman-percakapan.webm";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
+
+  const handleDeleteLocalAudio = () => {
+    const performDelete = () => {
+      if (meetingId) {
+        void deleteLocalRecording(meetingId);
+      }
+      setRecordedAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      setLocalAudioMeta(null);
+      onAudioCapturedRef.current?.(null);
+    };
+
+    if (onRequestConfirm) {
+      onRequestConfirm({
+        title: "Hapus Rekaman Audio Lokal?",
+        description:
+          "File rekaman suara di perangkat ini akan dihapus untuk menghemat memori. Teks transkrip dan ringkasan rapat tetap tersimpan.",
+        confirmLabel: "Hapus Audio Lokal",
+        variant: "danger",
+        onConfirm: performDelete,
+      });
+    } else {
+      performDelete();
     }
   };
 
@@ -1327,17 +1478,53 @@ export function VoiceRecorderBar({
         </div>
       )}
 
+      {uploadProgressMsg && (
+        <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-sky-50/80 dark:bg-sky-950/40 border border-sky-200/80 dark:border-sky-800/60 text-xs text-sky-800 dark:text-sky-200">
+          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span>{uploadProgressMsg}</span>
+        </div>
+      )}
+
       {(recordedAudioUrl || recoveredAudioUrl) && !isRecording && (
-        <div className="flex flex-wrap items-center gap-3 pt-1 text-xs text-slate-600 dark:text-slate-400">
-          <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
-            <Volume2 className="w-3.5 h-3.5" />
-            {recordedAudioUrl ? "Putar Ulang Rekaman Suara:" : "Rekaman Suara Dipulihkan:"}
-          </span>
-          <audio
-            controls
-            src={recordedAudioUrl ?? recoveredAudioUrl ?? undefined}
-            className="h-8 max-w-full"
-          />
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800/80 text-xs text-slate-600 dark:text-slate-400">
+          <div className="flex flex-wrap items-center gap-3 min-w-0">
+            <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
+              <HardDrive className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              {localAudioMeta
+                ? `Tersimpan lokal di perangkat (${formatBytes(localAudioMeta.sizeBytes)})`
+                : recordedAudioUrl
+                  ? "Putar Ulang Rekaman Lokal:"
+                  : "Rekaman Suara Dipulihkan:"}
+            </span>
+            <audio
+              controls
+              src={recordedAudioUrl ?? recoveredAudioUrl ?? undefined}
+              className="h-8 max-w-full"
+            />
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleDownloadLocalAudio}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+              title="Unduh file rekaman audio ke perangkat"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Unduh Audio
+            </button>
+            {localAudioMeta && (
+              <button
+                type="button"
+                onClick={handleDeleteLocalAudio}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900/70 bg-rose-50/70 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50 transition-colors cursor-pointer"
+                title="Hapus file rekaman lokal untuk menghemat ruang perangkat"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Hapus Lokal
+              </button>
+            )}
+          </div>
         </div>
       )}
 

@@ -27,7 +27,8 @@ import {
 import type { ConfirmDialogRequest, MeetingActionItem, MeetingNoteRecord } from "../types/meeting";
 import { SUPPORTED_LANGUAGES } from "../types/meeting";
 import { exportMeetingToPdf, exportMeetingsToCsv } from "../lib/exporters";
-import { extractBaseMimeType, safeParseJsonResponse } from "../lib/safeFetchJson";
+import { safeParseJsonResponse } from "../lib/safeFetchJson";
+import { getLocalRecording, transcribeBlobInChunks } from "../lib/localAudioStore";
 import { VoiceRecorderBar } from "./VoiceRecorderBar";
 import { MeetingCopilotPanel } from "./MeetingCopilotPanel";
 import { NotulisStudioPanel } from "./NotulisStudioPanel";
@@ -503,35 +504,33 @@ export function MeetingDocumentView({
     let transcribeErrorMsg: string | null = null;
 
     try {
-      // Step 1: If live transcript is sparse but full audio exists, transcribe entire audio first
-      if (workingTranscript.length < 15 && audioPayload?.base64) {
-        const isVercelHost =
-          typeof window !== "undefined" &&
-          window.location.hostname.endsWith(".vercel.app");
-        if (isVercelHost && audioPayload.base64.length > 4_000_000) {
-          transcribeErrorMsg =
-            "Ukuran rekaman penuh melebihi batas server Vercel (4,5 MB). Rekam dalam bagian yang lebih pendek agar transkripsi otomatis berjalan lancar.";
-        } else {
+      // Step 1: If live transcript is sparse, transcribe locally stored audio in safe chunks
+      if (workingTranscript.length < 15) {
+        let localBlob: Blob | null = audioPayload?.blob ?? null;
+        let localMime = audioPayload?.mimeType || "audio/webm";
+
+        if (!localBlob && workingMeeting.id) {
+          const saved = await getLocalRecording(workingMeeting.id);
+          if (saved?.blob && saved.blob.size > 0) {
+            localBlob = saved.blob;
+            localMime = saved.mimeType;
+          }
+        }
+
+        if (localBlob && localBlob.size > 0) {
           setAutoPipelineStage("refining");
-          setAutoPipelineMessage("Mengubah rekaman suara percakapan menjadi teks...");
+          setAutoPipelineMessage("Mengubah rekaman audio lokal menjadi teks...");
           try {
-            const trResp = await fetch("/api/transcribe-audio", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                audioBase64: audioPayload.base64,
-                mimeType: extractBaseMimeType(audioPayload.mimeType),
-                language: workingMeeting.language,
-              }),
-            });
-            const trData = await safeParseJsonResponse<{ transcript?: string; error?: string }>(
-              trResp,
-              "Gagal mengubah rekaman audio menjadi teks."
+            const chunkedTranscript = await transcribeBlobInChunks(
+              localBlob,
+              localMime,
+              workingMeeting.language,
+              (prog) => {
+                setAutoPipelineMessage(prog.message);
+              }
             );
-            if (!trResp.ok) {
-              transcribeErrorMsg = trData.error || "Gagal mengubah rekaman audio menjadi teks.";
-            } else if (trData.transcript?.trim()) {
-              workingTranscript = trData.transcript.trim();
+            if (chunkedTranscript) {
+              workingTranscript = chunkedTranscript;
               workingMeeting = {
                 ...latestMeetingRef.current,
                 updatedAtIso: new Date().toISOString(),
@@ -546,7 +545,7 @@ export function MeetingDocumentView({
             transcribeErrorMsg =
               trErr instanceof Error
                 ? trErr.message
-                : "Gagal memproses transkripsi rekaman audio.";
+                : "Gagal memproses transkripsi rekaman audio lokal.";
           }
         }
       }
@@ -926,6 +925,7 @@ export function MeetingDocumentView({
       <VoiceRecorderBar
         meetingId={meeting.id}
         meetingTitle={meeting.content.title}
+        meetingDurationSeconds={meeting.durationSeconds}
         transcriptText={meeting.content.transcript}
         selectedLanguage={meeting.language}
         recoveredAudioUrl={recoveredAudio?.objectUrl ?? null}
@@ -943,6 +943,7 @@ export function MeetingDocumentView({
         }
         onCleanRecordingStop={() => onCleanRecordingStop?.(meeting.id)}
         onAutoSummarizeAfterStop={(audio) => void handleAutoSummarizeAfterStop(audio)}
+        onRequestConfirm={onRequestConfirm}
       />
 
       {/* Segmented Workspace Switcher */}
