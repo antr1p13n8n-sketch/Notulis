@@ -1,0 +1,245 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-Deny Catch-All
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable Hardened Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Entity Validation Blueprints
+    function isValidUserProfile(data, userId) {
+      return data.uid is string
+        && data.uid == userId
+        && isValidId(data.uid)
+        && data.e2eeEnabled is bool
+        && data.autoDriveBackup is bool
+        && (!('email' in data) || (data.email is string && data.email.size() <= 320))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && (!('e2eeSalt' in data) || (data.e2eeSalt is string && data.e2eeSalt.size() <= 128))
+        && (!('e2eeVerificationHash' in data) || (data.e2eeVerificationHash is string && data.e2eeVerificationHash.size() <= 256))
+        && (!('driveBackupFileId' in data) || (data.driveBackupFileId is string && data.driveBackupFileId.size() <= 256))
+        && (!('lastBackupAt' in data) || (data.lastBackupAt is string && data.lastBackupAt.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMeetingNote(data, userId, meetingId) {
+      return data.id is string
+        && data.id == meetingId
+        && isValidId(data.id)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.encryptedPayload is string
+        && data.encryptedPayload.size() >= 1
+        && data.encryptedPayload.size() <= 750000
+        && data.encryptionIv is string
+        && data.encryptionIv.size() >= 1
+        && data.encryptionIv.size() <= 128
+        && data.language is string
+        && data.language.size() >= 2
+        && data.language.size() <= 16
+        && data.durationSeconds is int
+        && data.durationSeconds >= 0
+        && data.durationSeconds <= 86400
+        && (!('calendarEventId' in data) || (data.calendarEventId is string && data.calendarEventId.size() <= 256))
+        && data.meetingDate is string
+        && data.meetingDate.size() >= 1
+        && data.meetingDate.size() <= 64
+        && data.isArchived is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLocationReminder(data, userId, reminderId) {
+      return data.id is string
+        && data.id == reminderId
+        && isValidId(data.id)
+        && data.ownerId is string
+        && data.ownerId == userId
+        && isValidId(data.ownerId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.locationName is string
+        && data.locationName.size() >= 1
+        && data.locationName.size() <= 160
+        && (!('meetingId' in data) || (data.meetingId is string && data.meetingId.size() <= 128))
+        && (data.latitude is int || data.latitude is float)
+        && data.latitude >= -90
+        && data.latitude <= 90
+        && (data.longitude is int || data.longitude is float)
+        && data.longitude >= -180
+        && data.longitude <= 180
+        && data.radiusMeters is int
+        && data.radiusMeters >= 50
+        && data.radiusMeters <= 50000
+        && data.triggerOn in ['arrive', 'leave']
+        && data.isActive is bool
+        && (!('lastTriggeredAt' in data) || (data.lastTriggeredAt is string && data.lastTriggeredAt.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Users Collection (Owner-Only PII & E2EE Configuration)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && incoming().keys().hasAll(['uid', 'e2eeEnabled', 'autoDriveBackup', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly([
+          'uid', 'email', 'displayName', 'e2eeSalt', 'e2eeVerificationHash',
+          'e2eeEnabled', 'autoDriveBackup', 'driveBackupFileId', 'lastBackupAt',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['e2eeSalt', 'e2eeVerificationHash', 'e2eeEnabled', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['autoDriveBackup', 'driveBackupFileId', 'lastBackupAt', 'updatedAt'])
+        );
+
+      allow delete: if false;
+
+      // Encrypted Meeting Notes Subcollection
+      match /meetings/{meetingId} {
+        allow get: if isValidId(userId)
+          && isValidId(meetingId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(meetingId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll([
+            'id', 'ownerId', 'encryptedPayload', 'encryptionIv',
+            'language', 'durationSeconds', 'meetingDate', 'isArchived',
+            'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'id', 'ownerId', 'encryptedPayload', 'encryptionIv',
+            'language', 'durationSeconds', 'calendarEventId', 'meetingDate',
+            'isArchived', 'createdAt', 'updatedAt'
+          ])
+          && isValidMeetingNote(incoming(), userId, meetingId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(meetingId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidMeetingNote(incoming(), userId, meetingId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'encryptedPayload', 'encryptionIv', 'language', 'durationSeconds',
+              'calendarEventId', 'meetingDate', 'isArchived', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['isArchived', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['calendarEventId', 'updatedAt'])
+          );
+
+        allow delete: if isValidId(userId)
+          && isValidId(meetingId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      // Location-Based Reminder Notifications Subcollection
+      match /locationReminders/{reminderId} {
+        allow get: if isValidId(userId)
+          && isValidId(reminderId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(reminderId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().keys().hasAll([
+            'id', 'ownerId', 'title', 'locationName',
+            'latitude', 'longitude', 'radiusMeters', 'triggerOn',
+            'isActive', 'createdAt', 'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'id', 'ownerId', 'title', 'locationName', 'meetingId',
+            'latitude', 'longitude', 'radiusMeters', 'triggerOn',
+            'isActive', 'lastTriggeredAt', 'createdAt', 'updatedAt'
+          ])
+          && isValidLocationReminder(incoming(), userId, reminderId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(reminderId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidLocationReminder(incoming(), userId, reminderId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastTriggeredAt', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'locationName', 'meetingId', 'latitude', 'longitude',
+              'radiusMeters', 'triggerOn', 'isActive', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isValidId(userId)
+          && isValidId(reminderId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

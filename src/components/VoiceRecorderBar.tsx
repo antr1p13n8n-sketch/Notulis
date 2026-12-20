@@ -1,0 +1,940 @@
+import { useEffect, useRef, useState } from "react";
+import { Globe, Mic, Pause, Play, Radio, Square, Upload, Volume2 } from "lucide-react";
+import { SUPPORTED_LANGUAGES } from "../types/meeting";
+import { releaseScreenWakeLock, requestScreenWakeLock } from "../lib/backgroundRunner";
+import type { CapturedAudioPayload } from "./RecordingAnalysisPanel";
+
+interface VoiceRecorderBarProps {
+  meetingId?: string;
+  selectedLanguage: string;
+  recoveredAudioUrl?: string | null;
+  onLanguageChange: (lang: string) => void;
+  onAppendTranscript: (text: string) => void;
+  onDurationTick: (addedSeconds: number) => void;
+  onAudioCaptured?: (audio: CapturedAudioPayload | null) => void;
+  onRecordingStateChange?: (state: { isRecording: boolean; interimText: string }) => void;
+  onAutoSaveAudioChunk?: (chunk: Blob, mimeType: string) => void;
+  onCleanRecordingStop?: () => void;
+  onQuickSummarizePrompt?: () => void;
+}
+
+type CaptureEngineMode = "idle" | "connecting" | "live" | "adaptive";
+
+const TARGET_SAMPLE_RATE = 16000;
+
+const WORKLET_PROCESSOR_CODE = `
+class PcmCaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._buffer = [];
+    this._chunkTarget = 2048;
+  }
+  process(inputs) {
+    const input = inputs[0];
+    if (input && input[0] && input[0].length > 0) {
+      const ch = input[0];
+      for (let i = 0; i < ch.length; i++) {
+        this._buffer.push(ch[i]);
+      }
+      if (this._buffer.length >= this._chunkTarget) {
+        const out = new Float32Array(this._buffer);
+        this._buffer.length = 0;
+        this.port.postMessage(out, [out.buffer]);
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("notulis-pcm-processor", PcmCaptureProcessor);
+`;
+
+function downsampleFloat32(
+  input: Float32Array,
+  fromRate: number,
+  toRate: number = TARGET_SAMPLE_RATE
+): Float32Array {
+  if (fromRate === toRate || fromRate <= 0) {
+    return input;
+  }
+  const ratio = fromRate / toRate;
+  const outputLength = Math.max(1, Math.round(input.length / ratio));
+  const result = new Float32Array(outputLength);
+  for (let i = 0; i < outputLength; i++) {
+    const srcIdx = i * ratio;
+    const low = Math.floor(srcIdx);
+    const high = Math.min(low + 1, input.length - 1);
+    const frac = srcIdx - low;
+    result[i] = input[low] * (1 - frac) + input[high] * frac;
+  }
+  return result;
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function float32ToPcm16Base64(float32: Float32Array): string {
+  const buffer = new ArrayBuffer(float32.length * 2);
+  const view = new DataView(buffer);
+  for (let i = 0; i < float32.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, float32[i]));
+    view.setInt16(i * 2, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+  }
+  return uint8ArrayToBase64(new Uint8Array(buffer));
+}
+
+function encodeFloat32ChunksToWavBase64(
+  chunks: Float32Array[],
+  sampleRate: number = TARGET_SAMPLE_RATE
+): string {
+  let totalSamples = 0;
+  for (const c of chunks) totalSamples += c.length;
+  const dataBytes = totalSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+  };
+
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataBytes, true);
+
+  let offset = 44;
+  for (const chunk of chunks) {
+    for (let i = 0; i < chunk.length; i++) {
+      const clamped = Math.max(-1, Math.min(1, chunk[i]));
+      view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+      offset += 2;
+    }
+  }
+
+  return uint8ArrayToBase64(new Uint8Array(buffer));
+}
+
+function computeRms(samples: Float32Array): number {
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) {
+    sum += samples[i] * samples[i];
+  }
+  return Math.sqrt(sum / Math.max(1, samples.length));
+}
+
+function formatClock(totalSeconds: number): string {
+  const hrs = Math.floor(totalSeconds / 3600);
+  const mins = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+const SPECTRUM_BAR_COLORS = [
+  "bg-cyan-500",
+  "bg-cyan-400",
+  "bg-sky-500",
+  "bg-sky-400",
+  "bg-blue-500",
+  "bg-indigo-500",
+  "bg-indigo-400",
+  "bg-violet-500",
+  "bg-violet-400",
+  "bg-purple-500",
+  "bg-fuchsia-500",
+  "bg-pink-500",
+  "bg-rose-500",
+  "bg-amber-500",
+  "bg-emerald-500",
+  "bg-teal-500",
+];
+
+export function VoiceRecorderBar({
+  meetingId,
+  selectedLanguage,
+  recoveredAudioUrl,
+  onLanguageChange,
+  onAppendTranscript,
+  onDurationTick,
+  onAudioCaptured,
+  onRecordingStateChange,
+  onAutoSaveAudioChunk,
+  onCleanRecordingStop,
+}: VoiceRecorderBarProps) {
+  const [isRecording, setIsRecording] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [isConnecting, setIsConnecting] = useState(false);
+  const [engineMode, setEngineMode] = useState<CaptureEngineMode>("idle");
+  const [isUploadingAudio, setIsUploadingAudio] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [interimText, setInterimText] = useState("");
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [engineNotice, setEngineNotice] = useState<string | null>(null);
+  const [audioLevels, setAudioLevels] = useState<number[]>(Array(16).fill(12));
+  const [recordedAudioUrl, setRecordedAudioUrl] = useState<string | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const isLiveReadyRef = useRef(false);
+  const streamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const workletUrlRef = useRef<string | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const animFrameRef = useRef<number | null>(null);
+  const timerRef = useRef<number | null>(null);
+  const pingTimerRef = useRef<number | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const isPausedRef = useRef(false);
+  const isRecordingActiveRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const engineModeRef = useRef<CaptureEngineMode>("idle");
+  const reconnectAttemptsRef = useRef(0);
+  const adaptiveBufferRef = useRef<Float32Array[]>([]);
+  const adaptiveSamplesCountRef = useRef(0);
+  const adaptiveFlushInFlightRef = useRef(false);
+  const selectedLangRef = useRef(selectedLanguage);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const onAppendRef = useRef(onAppendTranscript);
+  const onTickRef = useRef(onDurationTick);
+  const onAudioCapturedRef = useRef(onAudioCaptured);
+  const onRecordingStateRef = useRef(onRecordingStateChange);
+  const onAutoSaveAudioChunkRef = useRef(onAutoSaveAudioChunk);
+  const onCleanRecordingStopRef = useRef(onCleanRecordingStop);
+  useEffect(() => {
+    onAppendRef.current = onAppendTranscript;
+  }, [onAppendTranscript]);
+  useEffect(() => {
+    onTickRef.current = onDurationTick;
+  }, [onDurationTick]);
+  useEffect(() => {
+    onAudioCapturedRef.current = onAudioCaptured;
+  }, [onAudioCaptured]);
+  useEffect(() => {
+    onRecordingStateRef.current = onRecordingStateChange;
+  }, [onRecordingStateChange]);
+  useEffect(() => {
+    onAutoSaveAudioChunkRef.current = onAutoSaveAudioChunk;
+  }, [onAutoSaveAudioChunk]);
+  useEffect(() => {
+    onCleanRecordingStopRef.current = onCleanRecordingStop;
+  }, [onCleanRecordingStop]);
+  useEffect(() => {
+    selectedLangRef.current = selectedLanguage;
+  }, [selectedLanguage]);
+
+  // Notify parent whenever active recording or interim transcript changes
+  useEffect(() => {
+    onRecordingStateRef.current?.({
+      isRecording: isRecording || isConnecting,
+      interimText,
+    });
+  }, [isRecording, isConnecting, interimText]);
+
+  // Reset local session audio playback when switching between meetings
+  useEffect(() => {
+    setRecordedAudioUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+  }, [meetingId]);
+
+  const flushAdaptiveWavChunk = async (forceFlush = false) => {
+    if (adaptiveFlushInFlightRef.current) return;
+    const minSamples = forceFlush ? TARGET_SAMPLE_RATE * 0.6 : TARGET_SAMPLE_RATE * 5.2;
+    if (adaptiveSamplesCountRef.current < minSamples) return;
+
+    const chunks = adaptiveBufferRef.current;
+    adaptiveBufferRef.current = [];
+    adaptiveSamplesCountRef.current = 0;
+
+    let maxRms = 0;
+    for (const c of chunks) {
+      const r = computeRms(c);
+      if (r > maxRms) maxRms = r;
+    }
+    if (maxRms < 0.006) {
+      return;
+    }
+
+    adaptiveFlushInFlightRef.current = true;
+    try {
+      const wavBase64 = encodeFloat32ChunksToWavBase64(chunks, TARGET_SAMPLE_RATE);
+      const response = await fetch("/api/transcribe-audio", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          audioBase64: wavBase64,
+          mimeType: "audio/wav",
+          language: selectedLangRef.current,
+        }),
+      });
+      const data = (await response.json()) as { transcript?: string; error?: string };
+      if (!response.ok) {
+        if (
+          data.error &&
+          /API_KEY|GEMINI_API_KEY|PERMISSION_DENIED/i.test(data.error) &&
+          isMountedRef.current
+        ) {
+          setStatusError(data.error);
+        }
+        return;
+      }
+      if (data.transcript?.trim() && isMountedRef.current) {
+        onAppendRef.current(data.transcript.trim());
+      }
+    } catch {
+      // keep recording active
+    } finally {
+      adaptiveFlushInFlightRef.current = false;
+    }
+  };
+
+  const cleanupTimersAndWs = () => {
+    if (pingTimerRef.current !== null) {
+      window.clearInterval(pingTimerRef.current);
+      pingTimerRef.current = null;
+    }
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (wsRef.current) {
+      try {
+        wsRef.current.onopen = null;
+        wsRef.current.onmessage = null;
+        wsRef.current.onerror = null;
+        wsRef.current.onclose = null;
+        wsRef.current.close();
+      } catch {
+        // ignore
+      }
+      wsRef.current = null;
+    }
+    isLiveReadyRef.current = false;
+  };
+
+  const stopAllCapture = () => {
+    const wasAdaptive = engineModeRef.current === "adaptive";
+    isRecordingActiveRef.current = false;
+    engineModeRef.current = "idle";
+
+    if (wasAdaptive && adaptiveSamplesCountRef.current > TARGET_SAMPLE_RATE * 0.6) {
+      void flushAdaptiveWavChunk(true);
+    }
+
+    if (animFrameRef.current !== null) {
+      cancelAnimationFrame(animFrameRef.current);
+      animFrameRef.current = null;
+    }
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    mediaRecorderRef.current = null;
+
+    if (workletNodeRef.current) {
+      try {
+        workletNodeRef.current.port.onmessage = null;
+        workletNodeRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      workletNodeRef.current = null;
+    }
+    if (workletUrlRef.current) {
+      URL.revokeObjectURL(workletUrlRef.current);
+      workletUrlRef.current = null;
+    }
+    if (processorRef.current) {
+      try {
+        processorRef.current.onaudioprocess = null;
+        processorRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      processorRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      try {
+        void audioCtxRef.current.close();
+      } catch {
+        // ignore
+      }
+      audioCtxRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+
+    cleanupTimersAndWs();
+    adaptiveBufferRef.current = [];
+    adaptiveSamplesCountRef.current = 0;
+
+    void releaseScreenWakeLock();
+    isPausedRef.current = false;
+    if (isMountedRef.current) {
+      setIsRecording(false);
+      setIsPaused(false);
+      setIsConnecting(false);
+      setEngineMode("idle");
+      setInterimText("");
+      setEngineNotice(null);
+      setAudioLevels(Array(16).fill(12));
+    }
+  };
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      stopAllCapture();
+    };
+  }, []);
+
+  const handleUserStopRecording = () => {
+    stopAllCapture();
+    onCleanRecordingStopRef.current?.();
+  };
+
+  const switchToAdaptiveFallback = (reason?: string, scheduleReconnect = true) => {
+    if (!isRecordingActiveRef.current || !isMountedRef.current) return;
+
+    cleanupTimersAndWs();
+    engineModeRef.current = "adaptive";
+    setEngineMode("adaptive");
+    setIsConnecting(false);
+    setIsRecording(true);
+    setInterimText("");
+    setEngineNotice(
+      reason && /API_KEY|GEMINI_API_KEY|PERMISSION_DENIED/i.test(reason)
+        ? null
+        : "Mode Transkripsi Adaptif AI aktif — suara Anda tetap direkam & ditranskripsi otomatis setiap beberapa detik."
+    );
+
+    if (reason && /API_KEY|GEMINI_API_KEY|PERMISSION_DENIED/i.test(reason)) {
+      setStatusError(reason);
+      stopAllCapture();
+      return;
+    }
+
+    if (scheduleReconnect && reconnectAttemptsRef.current < 2) {
+      reconnectAttemptsRef.current += 1;
+      const delayMs = reconnectAttemptsRef.current === 1 ? 3500 : 8000;
+      reconnectTimerRef.current = window.setTimeout(() => {
+        if (isRecordingActiveRef.current && engineModeRef.current === "adaptive") {
+          openLiveWebSocket(true);
+        }
+      }, delayMs);
+    }
+  };
+
+  const openLiveWebSocket = (isRetry = false) => {
+    if (!isRecordingActiveRef.current) return;
+    cleanupTimersAndWs();
+
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(
+      `${protocol}//${window.location.host}/api/transcribe-live?lang=${encodeURIComponent(selectedLangRef.current)}`
+    );
+    wsRef.current = ws;
+
+    const readyWatchdog = window.setTimeout(() => {
+      if (isRecordingActiveRef.current && !isLiveReadyRef.current) {
+        switchToAdaptiveFallback("Sesi streaming lambat merespons.", !isRetry);
+      }
+    }, 6000);
+
+    ws.onopen = () => {
+      pingTimerRef.current = window.setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "ping" }));
+        }
+      }, 15_000);
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data as string) as {
+          type: string;
+          text?: string;
+          error?: string;
+        };
+        if (msg.type === "ready") {
+          window.clearTimeout(readyWatchdog);
+          isLiveReadyRef.current = true;
+          reconnectAttemptsRef.current = 0;
+          engineModeRef.current = "live";
+          if (isMountedRef.current) {
+            setIsConnecting(false);
+            setIsRecording(true);
+            setEngineMode("live");
+            setEngineNotice(null);
+            setStatusError(null);
+          }
+          // Flush any pending adaptive snippet before resuming live frames
+          if (adaptiveSamplesCountRef.current > TARGET_SAMPLE_RATE * 0.6) {
+            void flushAdaptiveWavChunk(true);
+          } else {
+            adaptiveBufferRef.current = [];
+            adaptiveSamplesCountRef.current = 0;
+          }
+        } else if (msg.type === "interim" && msg.text) {
+          if (isMountedRef.current) setInterimText(msg.text);
+        } else if (msg.type === "final" && msg.text) {
+          if (isMountedRef.current) setInterimText("");
+          onAppendRef.current(msg.text.trim());
+        } else if (msg.type === "error" || msg.type === "closed") {
+          window.clearTimeout(readyWatchdog);
+          if (isRecordingActiveRef.current) {
+            switchToAdaptiveFallback(msg.error, !isRetry);
+          }
+        }
+      } catch {
+        // ignore non-json
+      }
+    };
+
+    ws.onerror = () => {
+      window.clearTimeout(readyWatchdog);
+      if (isRecordingActiveRef.current) {
+        switchToAdaptiveFallback(undefined, !isRetry);
+      }
+    };
+
+    ws.onclose = () => {
+      window.clearTimeout(readyWatchdog);
+      if (isRecordingActiveRef.current && engineModeRef.current !== "adaptive") {
+        switchToAdaptiveFallback(undefined, !isRetry);
+      }
+    };
+  };
+
+  const handleCapturedFloat32Frame = (rawFrame: Float32Array, sourceRate: number) => {
+    if (!isRecordingActiveRef.current || isPausedRef.current) return;
+    const pcm16k = downsampleFloat32(rawFrame, sourceRate, TARGET_SAMPLE_RATE);
+
+    if (
+      engineModeRef.current === "live" &&
+      isLiveReadyRef.current &&
+      wsRef.current?.readyState === WebSocket.OPEN
+    ) {
+      const base64Pcm = float32ToPcm16Base64(pcm16k);
+      wsRef.current.send(JSON.stringify({ audio: base64Pcm }));
+      return;
+    }
+
+    // Buffer 16kHz PCM for adaptive chunk transcription while connecting or in adaptive mode
+    adaptiveBufferRef.current.push(pcm16k);
+    adaptiveSamplesCountRef.current += pcm16k.length;
+    if (
+      engineModeRef.current === "adaptive" &&
+      adaptiveSamplesCountRef.current >= TARGET_SAMPLE_RATE * 5.5
+    ) {
+      void flushAdaptiveWavChunk(false);
+    }
+  };
+
+  const startLiveRecording = async () => {
+    setStatusError(null);
+    setEngineNotice(null);
+    setIsConnecting(true);
+    setEngineMode("connecting");
+    engineModeRef.current = "connecting";
+    isRecordingActiveRef.current = true;
+    reconnectAttemptsRef.current = 0;
+    adaptiveBufferRef.current = [];
+    adaptiveSamplesCountRef.current = 0;
+    setElapsedSeconds(0);
+
+    if (recordedAudioUrl) {
+      URL.revokeObjectURL(recordedAudioUrl);
+      setRecordedAudioUrl(null);
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      streamRef.current = stream;
+      void requestScreenWakeLock();
+
+      // Capture full audio recording via MediaRecorder for playback & AI evaluation
+      recordedChunksRef.current = [];
+      if (typeof MediaRecorder !== "undefined") {
+        const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+          ? "audio/webm;codecs=opus"
+          : MediaRecorder.isTypeSupported("audio/webm")
+          ? "audio/webm"
+          : "";
+        const recorder = mimeType
+          ? new MediaRecorder(stream, { mimeType })
+          : new MediaRecorder(stream);
+        recorder.ondataavailable = (ev) => {
+          if (ev.data.size > 0) {
+            recordedChunksRef.current.push(ev.data);
+            onAutoSaveAudioChunkRef.current?.(ev.data, recorder.mimeType || "audio/webm");
+          }
+        };
+        recorder.onstop = () => {
+          if (recordedChunksRef.current.length > 0 && isMountedRef.current) {
+            const mime = recorder.mimeType || "audio/webm";
+            const blob = new Blob(recordedChunksRef.current, { type: mime });
+            setRecordedAudioUrl(URL.createObjectURL(blob));
+            const reader = new FileReader();
+            reader.onload = () => {
+              const res = String(reader.result || "");
+              const commaIdx = res.indexOf(",");
+              const b64 = commaIdx >= 0 ? res.slice(commaIdx + 1) : res;
+              if (b64) {
+                onAudioCapturedRef.current?.({
+                  base64: b64,
+                  mimeType: mime,
+                  fileName: "rekaman-langsung.webm",
+                });
+              }
+            };
+            reader.readAsDataURL(blob);
+          }
+        };
+        recorder.start(1000);
+        mediaRecorderRef.current = recorder;
+      }
+
+      // Initialize AudioContext cleanly (with native sample rate fallback + linear resampling)
+      let audioCtx: AudioContext;
+      try {
+        audioCtx = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
+      } catch {
+        audioCtx = new AudioContext();
+      }
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume();
+      }
+      audioCtxRef.current = audioCtx;
+      const sourceSampleRate = audioCtx.sampleRate;
+
+      const source = audioCtx.createMediaStreamSource(stream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 64;
+      analyserRef.current = analyser;
+      source.connect(analyser);
+
+      // Silent gain sink prevents audio echo while keeping graph active
+      const silentGain = audioCtx.createGain();
+      silentGain.gain.value = 0;
+      silentGain.connect(audioCtx.destination);
+
+      let workletAttached = false;
+      if (audioCtx.audioWorklet) {
+        try {
+          const blob = new Blob([WORKLET_PROCESSOR_CODE], { type: "application/javascript" });
+          const workletUrl = URL.createObjectURL(blob);
+          workletUrlRef.current = workletUrl;
+          await audioCtx.audioWorklet.addModule(workletUrl);
+          const workletNode = new AudioWorkletNode(audioCtx, "notulis-pcm-processor");
+          workletNode.port.onmessage = (e: MessageEvent<Float32Array>) => {
+            handleCapturedFloat32Frame(e.data, sourceSampleRate);
+          };
+          analyser.connect(workletNode);
+          workletNode.connect(silentGain);
+          workletNodeRef.current = workletNode;
+          workletAttached = true;
+        } catch {
+          workletAttached = false;
+        }
+      }
+
+      if (!workletAttached) {
+        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+        processor.onaudioprocess = (ev) => {
+          handleCapturedFloat32Frame(ev.inputBuffer.getChannelData(0), sourceSampleRate);
+        };
+        analyser.connect(processor);
+        processor.connect(silentGain);
+        processorRef.current = processor;
+      }
+
+      // Live visualizer loop
+      const freqData = new Uint8Array(analyser.frequencyBinCount);
+      const renderWave = () => {
+        if (!analyserRef.current) return;
+        analyserRef.current.getByteFrequencyData(freqData);
+        const bars: number[] = [];
+        for (let i = 0; i < 16; i++) {
+          const val = freqData[i] ?? 0;
+          bars.push(
+            isPausedRef.current
+              ? 12
+              : Math.max(12, Math.min(100, Math.round((val / 255) * 100)))
+          );
+        }
+        setAudioLevels(bars);
+        animFrameRef.current = requestAnimationFrame(renderWave);
+      };
+      animFrameRef.current = requestAnimationFrame(renderWave);
+
+      timerRef.current = window.setInterval(() => {
+        if (!isPausedRef.current && isRecordingActiveRef.current) {
+          setElapsedSeconds((prev) => prev + 1);
+          onTickRef.current(1);
+        }
+      }, 1000);
+
+      // Connect Gemini Live WebSocket
+      openLiveWebSocket(false);
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === "NotAllowedError"
+          ? "Izin mikrofon ditolak. Aktifkan izin mikrofon di browser Anda untuk mulai merekam."
+          : err instanceof Error
+          ? err.message
+          : "Tidak dapat mengakses mikrofon.";
+      setStatusError(msg);
+      stopAllCapture();
+    }
+  };
+
+  const togglePause = () => {
+    const next = !isPaused;
+    isPausedRef.current = next;
+    setIsPaused(next);
+    if (mediaRecorderRef.current) {
+      if (next && mediaRecorderRef.current.state === "recording") {
+        mediaRecorderRef.current.pause();
+      } else if (!next && mediaRecorderRef.current.state === "paused") {
+        mediaRecorderRef.current.resume();
+      }
+    }
+  };
+
+  const handleAudioFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = "";
+    setStatusError(null);
+    setIsUploadingAudio(true);
+
+    try {
+      const reader = new FileReader();
+      const base64: string = await new Promise((resolve, reject) => {
+        reader.onload = () => {
+          const res = String(reader.result || "");
+          const commaIdx = res.indexOf(",");
+          resolve(commaIdx >= 0 ? res.slice(commaIdx + 1) : res);
+        };
+        reader.onerror = () => reject(new Error("Gagal membaca berkas audio."));
+        reader.readAsDataURL(file);
+      });
+
+      const mimeType = file.type || "audio/mp3";
+      onAudioCapturedRef.current?.({
+        base64,
+        mimeType,
+        fileName: file.name,
+      });
+
+      const response = await fetch("/api/transcribe-audio", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          audioBase64: base64,
+          mimeType,
+          language: selectedLanguage,
+        }),
+      });
+
+      const data = (await response.json()) as { transcript?: string; error?: string };
+      if (!response.ok) {
+        throw new Error(data.error || "Gagal mentranskripsi file audio.");
+      }
+
+      if (data.transcript) {
+        onAppendTranscript(data.transcript);
+      }
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : "Gagal memproses file audio.");
+    } finally {
+      setIsUploadingAudio(false);
+    }
+  };
+
+  return (
+    <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          {!isRecording && !isConnecting ? (
+            <button
+              type="button"
+              onClick={startLiveRecording}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl bg-gradient-to-r from-sky-500 via-blue-600 to-indigo-600 text-white hover:brightness-110 transition-all whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Mic className="w-4 h-4" />
+              Rekam Suara Real-Time
+            </button>
+          ) : (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={togglePause}
+                disabled={isConnecting}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                {isPaused ? "Lanjutkan" : "Jeda"}
+              </button>
+              <button
+                type="button"
+                onClick={handleUserStopRecording}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-semibold rounded-xl bg-gradient-to-r from-rose-600 to-red-600 text-white hover:brightness-110 transition-all whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                Selesai Rekam
+              </button>
+            </div>
+          )}
+
+          <label className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-xl border border-emerald-200/80 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200">
+            <Globe className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span className="sr-only">Pilih Bahasa Transkripsi</span>
+            <select
+              value={selectedLanguage}
+              onChange={(e) => onLanguageChange(e.target.value)}
+              disabled={isRecording || isConnecting}
+              className="bg-transparent text-xs font-medium text-slate-800 dark:text-slate-100 focus:outline-none cursor-pointer disabled:opacity-60"
+            >
+              {SUPPORTED_LANGUAGES.map((lang) => (
+                <option key={lang.code} value={lang.code} className="bg-white dark:bg-slate-900">
+                  {lang.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="audio/*"
+            onChange={handleAudioFileUpload}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={isRecording || isUploadingAudio}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl border border-violet-200/80 dark:border-violet-800/70 bg-violet-50/60 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300 hover:bg-violet-100/80 dark:hover:bg-violet-900/40 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            {isUploadingAudio ? "Mentranskripsi Audio..." : "Unggah Rekaman Suara"}
+          </button>
+        </div>
+
+        {(isRecording || isConnecting) && (
+          <div className="flex items-center gap-3">
+            <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              <Radio
+                className={`w-3.5 h-3.5 ${
+                  engineMode === "live"
+                    ? "text-emerald-500"
+                    : engineMode === "adaptive"
+                    ? "text-amber-500"
+                    : "text-sky-500"
+                }`}
+              />
+              {engineMode === "live"
+                ? "AudioWorklet Live"
+                : engineMode === "adaptive"
+                ? "AI Adaptif"
+                : "Menyambung"}
+            </span>
+            <div className="flex items-end gap-0.5 h-5" aria-hidden="true">
+              {audioLevels.map((lvl, idx) => (
+                <span
+                  key={idx}
+                  style={{ height: `${lvl}%` }}
+                  className={`w-1 rounded-full transition-all duration-75 ${
+                    isPaused
+                      ? "bg-slate-300 dark:bg-slate-600"
+                      : SPECTRUM_BAR_COLORS[idx % SPECTRUM_BAR_COLORS.length]
+                  }`}
+                />
+              ))}
+            </div>
+            <span className="text-xs font-mono font-semibold text-indigo-700 dark:text-indigo-300 tabular-nums">
+              {isConnecting
+                ? "Menghubungkan..."
+                : isPaused
+                ? `Jeda · ${formatClock(elapsedSeconds)}`
+                : formatClock(elapsedSeconds)}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {engineNotice && (
+        <div className="px-3 py-2 rounded-lg bg-amber-50/80 dark:bg-amber-950/40 border border-amber-200/80 dark:border-amber-800/60 text-xs text-amber-800 dark:text-amber-200">
+          {engineNotice}
+        </div>
+      )}
+
+      {interimText && (
+        <div className="px-3 py-2 rounded-lg bg-sky-50/70 dark:bg-sky-950/40 border border-sky-200/70 dark:border-sky-800/60 text-xs text-sky-900 dark:text-sky-200">
+          <span className="font-medium mr-1.5">Mendengarkan:</span>
+          <span>{interimText}</span>
+        </div>
+      )}
+
+      {(recordedAudioUrl || recoveredAudioUrl) && !isRecording && (
+        <div className="flex flex-wrap items-center gap-3 pt-1 text-xs text-slate-600 dark:text-slate-400">
+          <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
+            <Volume2 className="w-3.5 h-3.5" />
+            {recordedAudioUrl ? "Putar Ulang Rekaman Suara:" : "Rekaman Suara Dipulihkan:"}
+          </span>
+          <audio
+            controls
+            src={recordedAudioUrl ?? recoveredAudioUrl ?? undefined}
+            className="h-8 max-w-full"
+          />
+        </div>
+      )}
+
+      {statusError && (
+        <p className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+          {statusError}
+        </p>
+      )}
+    </div>
+  );
+}

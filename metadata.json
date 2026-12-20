@@ -1,0 +1,6 @@
+{
+  "name": "Notula",
+  "description": "Aplikasi pencatat rapat pintar dengan transkripsi suara real-time multi-bahasa, ringkasan otomatis AI, enkripsi ujung-ke-ujung, sinkronisasi Google Calendar, pengingat berbasis lokasi, serta ekspor PDF, CSV, dan Google Docs.",
+  "requestFramePermissions": ["microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
