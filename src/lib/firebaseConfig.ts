@@ -1,5 +1,3 @@
-import defaultFirebaseConfigJson from "../../firebase-applet-config.json";
-
 export interface EditableFirebaseConfig {
   apiKey: string;
   authDomain: string;
@@ -17,21 +15,15 @@ export type FirebaseConfigSource = "custom" | "env" | "default";
 export const CUSTOM_FIREBASE_CONFIG_KEY = "notulis_custom_firebase_config_v1";
 
 const DEFAULT_CONFIG: EditableFirebaseConfig = {
-  apiKey: String(defaultFirebaseConfigJson.apiKey ?? ""),
-  authDomain: String(defaultFirebaseConfigJson.authDomain ?? ""),
-  projectId: String(defaultFirebaseConfigJson.projectId ?? ""),
-  storageBucket: String(defaultFirebaseConfigJson.storageBucket ?? ""),
-  messagingSenderId: String(defaultFirebaseConfigJson.messagingSenderId ?? ""),
-  appId: String(defaultFirebaseConfigJson.appId ?? ""),
-  firestoreDatabaseId: String(
-    (defaultFirebaseConfigJson as { firestoreDatabaseId?: string }).firestoreDatabaseId ?? ""
-  ),
-  measurementId: String(
-    (defaultFirebaseConfigJson as { measurementId?: string }).measurementId ?? ""
-  ),
-  oAuthClientId: String(
-    (defaultFirebaseConfigJson as { oAuthClientId?: string }).oAuthClientId ?? ""
-  ),
+  apiKey: "AIzaSyBUTKYEolB0nzwPpZYOtCJcZNTwmdr1_nM",
+  authDomain: "notulis-3e04b.firebaseapp.com",
+  projectId: "notulis-3e04b",
+  storageBucket: "notulis-3e04b.firebasestorage.app",
+  messagingSenderId: "1066335023507",
+  appId: "1:1066335023507:web:0b0b543bf6c443d75a7866",
+  firestoreDatabaseId: "",
+  measurementId: "",
+  oAuthClientId: "",
 };
 
 function getEnvFirebaseConfig(): EditableFirebaseConfig | null {
