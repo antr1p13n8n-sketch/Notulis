@@ -432,12 +432,21 @@ export function VoiceRecorderBar({
         if (!response.ok) {
           if (
             data.error &&
-            /API_KEY|GEMINI_API_KEY|PERMISSION_DENIED/i.test(data.error) &&
+            /API_KEY|GEMINI_API_KEY|PERMISSION_DENIED|server|terlalu besar|timeout/i.test(
+              data.error
+            ) &&
             isMountedRef.current
           ) {
             setStatusError(data.error);
           }
           return;
+        }
+        if (isMountedRef.current) {
+          setStatusError((prev) =>
+            prev && /API_KEY|GEMINI_API_KEY|Server API|timeout|terlalu besar/i.test(prev)
+              ? null
+              : prev
+          );
         }
         if (data.transcript?.trim() && isMountedRef.current) {
           onAppendRef.current(data.transcript.trim());
@@ -445,7 +454,9 @@ export function VoiceRecorderBar({
       } catch (err) {
         if (
           err instanceof Error &&
-          /API_KEY|GEMINI_API_KEY|PERMISSION_DENIED/i.test(err.message) &&
+          /API_KEY|GEMINI_API_KEY|PERMISSION_DENIED|Server API|timeout|terlalu besar/i.test(
+            err.message
+          ) &&
           isMountedRef.current
         ) {
           setStatusError(err.message);

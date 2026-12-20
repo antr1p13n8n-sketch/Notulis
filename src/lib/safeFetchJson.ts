@@ -48,6 +48,21 @@ export async function safeParseJsonResponse<T = Record<string, unknown>>(
         response.status
       );
     }
+    if (
+      response.status === 500 &&
+      /a server error has occurred|function_invocation_failed/i.test(trimmed)
+    ) {
+      throw new ApiResponseError(
+        "Server API sedang mengalami gangguan (HTTP 500). Pastikan aplikasi sudah di-deploy ulang dan GEMINI_API_KEY aktif di environment Vercel.",
+        500
+      );
+    }
+    if (/a server error has occurred|function_invocation_failed/i.test(trimmed)) {
+      throw new ApiResponseError(
+        "Server API mengalami gangguan saat memproses rekaman. Silakan coba lagi atau periksa log deployment.",
+        response.status || 500
+      );
+    }
     if (response.status === 502 || response.status === 503) {
       throw new ApiResponseError(
         "Layanan server sedang sibuk atau memulai ulang. Silakan coba lagi.",

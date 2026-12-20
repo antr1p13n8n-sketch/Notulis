@@ -135,7 +135,18 @@ export { createGeminiClient, createAudioGeminiClient, createLiveGeminiClient };
 export function createApiApp(options: CreateApiAppOptions = {}): Express {
   const isServerless = Boolean(options.serverless);
   const app = express();
-  app.use(express.json({ limit: "25mb" }));
+  const jsonParser = express.json({ limit: "25mb" });
+  app.use((req, res, next) => {
+    const rawReq = req as express.Request & { _body?: boolean; readableEnded?: boolean };
+    if (
+      rawReq._body ||
+      (rawReq.readableEnded && req.body !== undefined && req.body !== null)
+    ) {
+      next();
+      return;
+    }
+    jsonParser(req, res, next);
+  });
 
   // Health check
   app.get("/api/health", (_req, res) => {

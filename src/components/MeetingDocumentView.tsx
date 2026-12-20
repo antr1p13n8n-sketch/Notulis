@@ -505,41 +505,49 @@ export function MeetingDocumentView({
     try {
       // Step 1: If live transcript is sparse but full audio exists, transcribe entire audio first
       if (workingTranscript.length < 15 && audioPayload?.base64) {
-        setAutoPipelineStage("refining");
-        setAutoPipelineMessage("Mengubah rekaman suara percakapan menjadi teks...");
-        try {
-          const trResp = await fetch("/api/transcribe-audio", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              audioBase64: audioPayload.base64,
-              mimeType: extractBaseMimeType(audioPayload.mimeType),
-              language: workingMeeting.language,
-            }),
-          });
-          const trData = await safeParseJsonResponse<{ transcript?: string; error?: string }>(
-            trResp,
-            "Gagal mengubah rekaman audio menjadi teks."
-          );
-          if (!trResp.ok) {
-            transcribeErrorMsg = trData.error || "Gagal mengubah rekaman audio menjadi teks.";
-          } else if (trData.transcript?.trim()) {
-            workingTranscript = trData.transcript.trim();
-            workingMeeting = {
-              ...latestMeetingRef.current,
-              updatedAtIso: new Date().toISOString(),
-              content: {
-                ...latestMeetingRef.current.content,
-                transcript: workingTranscript,
-              },
-            };
-            onUpdateMeeting(workingMeeting);
-          }
-        } catch (trErr) {
+        const isVercelHost =
+          typeof window !== "undefined" &&
+          window.location.hostname.endsWith(".vercel.app");
+        if (isVercelHost && audioPayload.base64.length > 4_000_000) {
           transcribeErrorMsg =
-            trErr instanceof Error
-              ? trErr.message
-              : "Gagal memproses transkripsi rekaman audio.";
+            "Ukuran rekaman penuh melebihi batas server Vercel (4,5 MB). Rekam dalam bagian yang lebih pendek agar transkripsi otomatis berjalan lancar.";
+        } else {
+          setAutoPipelineStage("refining");
+          setAutoPipelineMessage("Mengubah rekaman suara percakapan menjadi teks...");
+          try {
+            const trResp = await fetch("/api/transcribe-audio", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                audioBase64: audioPayload.base64,
+                mimeType: extractBaseMimeType(audioPayload.mimeType),
+                language: workingMeeting.language,
+              }),
+            });
+            const trData = await safeParseJsonResponse<{ transcript?: string; error?: string }>(
+              trResp,
+              "Gagal mengubah rekaman audio menjadi teks."
+            );
+            if (!trResp.ok) {
+              transcribeErrorMsg = trData.error || "Gagal mengubah rekaman audio menjadi teks.";
+            } else if (trData.transcript?.trim()) {
+              workingTranscript = trData.transcript.trim();
+              workingMeeting = {
+                ...latestMeetingRef.current,
+                updatedAtIso: new Date().toISOString(),
+                content: {
+                  ...latestMeetingRef.current.content,
+                  transcript: workingTranscript,
+                },
+              };
+              onUpdateMeeting(workingMeeting);
+            }
+          } catch (trErr) {
+            transcribeErrorMsg =
+              trErr instanceof Error
+                ? trErr.message
+                : "Gagal memproses transkripsi rekaman audio.";
+          }
         }
       }
 
