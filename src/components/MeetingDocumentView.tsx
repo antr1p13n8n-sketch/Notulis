@@ -56,6 +56,9 @@ interface MeetingDocumentViewProps {
     meeting: MeetingNoteRecord,
     audio?: CapturedAudioPayload | null
   ) => Promise<void>;
+  getDriveAccessToken?: () => string | null;
+  onConnectGoogleDrive?: () => Promise<string | null>;
+  onOpenServerDiagnostics?: () => void;
   onExportGoogleDocs: (meeting: MeetingNoteRecord) => Promise<{ url: string }>;
   onSyncToCalendar: (meeting: MeetingNoteRecord) => Promise<void>;
   onDeleteMeeting: (meetingId: string) => Promise<void>;
@@ -128,6 +131,9 @@ export function MeetingDocumentView({
   onUpdateMeeting,
   onSummarizeAi,
   onAnalyzeRecording,
+  getDriveAccessToken,
+  onConnectGoogleDrive,
+  onOpenServerDiagnostics,
   onExportGoogleDocs,
   onSyncToCalendar,
   onDeleteMeeting,
@@ -433,31 +439,67 @@ export function MeetingDocumentView({
     });
   };
 
+  const splitTranscriptForRefine = (text: string): string[] => {
+    const MAX_REFINE_CHARS = 15_000;
+    if (text.length <= 18_000) return [text];
+    const parts: string[] = [];
+    let cursor = 0;
+    while (cursor < text.length) {
+      let end = Math.min(text.length, cursor + MAX_REFINE_CHARS);
+      if (end < text.length) {
+        const nlIdx = text.lastIndexOf("\n", end);
+        if (nlIdx > cursor + MAX_REFINE_CHARS * 0.5) {
+          end = nlIdx;
+        } else {
+          const spIdx = text.lastIndexOf(" ", end);
+          if (spIdx > cursor + MAX_REFINE_CHARS * 0.5) end = spIdx;
+        }
+      }
+      const part = text.slice(cursor, end).trim();
+      if (part) parts.push(part);
+      cursor = end;
+    }
+    return parts;
+  };
+
   const handleRefineTranscript = async () => {
     const current = latestMeetingRef.current;
-    if (!current.content.transcript.trim() || isRefiningTranscript) return;
+    const raw = current.content.transcript.trim();
+    if (!raw || isRefiningTranscript) return;
     setIsRefiningTranscript(true);
     setActionBanner(null);
     try {
-      const resp = await fetch("/api/refine-transcript", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          transcript: current.content.transcript,
-          language: current.language,
-        }),
-      });
-      const data = await safeParseJsonResponse<{ refinedTranscript?: string; error?: string }>(
-        resp,
-        "Gagal merapikan transkrip dengan AI."
-      );
-      if (!resp.ok || !data.refinedTranscript) {
-        throw new Error(data.error || "Gagal merapikan transkrip dengan AI.");
+      const segments = splitTranscriptForRefine(raw);
+      const refinedParts: string[] = [];
+      for (let i = 0; i < segments.length; i++) {
+        if (segments.length > 1) {
+          setActionBanner(`Merapikan dialog pembicara (bagian ${i + 1}/${segments.length})...`);
+        }
+        const resp = await fetch("/api/refine-transcript", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            transcript: segments[i],
+            language: current.language,
+          }),
+        });
+        const data = await safeParseJsonResponse<{ refinedTranscript?: string; error?: string }>(
+          resp,
+          "Gagal merapikan transkrip dengan AI."
+        );
+        if (!resp.ok || !data.refinedTranscript) {
+          throw new Error(data.error || "Gagal merapikan transkrip dengan AI.");
+        }
+        refinedParts.push(data.refinedTranscript.trim());
       }
+
       onUpdateMeeting({
-        ...current,
+        ...latestMeetingRef.current,
         updatedAtIso: new Date().toISOString(),
-        content: { ...current.content, transcript: data.refinedTranscript },
+        content: {
+          ...latestMeetingRef.current.content,
+          transcript: refinedParts.join("\n\n"),
+        },
       });
       setTranscriptViewMode("dialog");
       setActionBanner("Transkrip berhasil dirapikan & dikelompokkan pembicaranya oleh AI.");
@@ -527,19 +569,25 @@ export function MeetingDocumentView({
               workingMeeting.language,
               (prog) => {
                 setAutoPipelineMessage(prog.message);
+              },
+              (chunkText) => {
+                if (!chunkText) return;
+                const prevText = latestMeetingRef.current.content.transcript.trim();
+                const merged = prevText ? `${prevText}\n${chunkText}` : chunkText;
+                workingTranscript = merged;
+                workingMeeting = {
+                  ...latestMeetingRef.current,
+                  updatedAtIso: new Date().toISOString(),
+                  content: {
+                    ...latestMeetingRef.current.content,
+                    transcript: merged,
+                  },
+                };
+                onUpdateMeeting(workingMeeting);
               }
             );
-            if (chunkedTranscript) {
+            if (chunkedTranscript && workingTranscript.length < chunkedTranscript.length) {
               workingTranscript = chunkedTranscript;
-              workingMeeting = {
-                ...latestMeetingRef.current,
-                updatedAtIso: new Date().toISOString(),
-                content: {
-                  ...latestMeetingRef.current.content,
-                  transcript: workingTranscript,
-                },
-              };
-              onUpdateMeeting(workingMeeting);
             }
           } catch (trErr) {
             transcribeErrorMsg =
@@ -567,26 +615,43 @@ export function MeetingDocumentView({
         return;
       }
 
-      // Step 2: Refine & separate speaker turns automatically (non-blocking if AI refine fails)
+      // Step 2: Refine & separate speaker turns automatically (chunked for 3-hour transcripts, non-blocking)
       setAutoPipelineStage("refining");
       setAutoPipelineMessage("Merapikan dialog & memisahkan pembicara secara otomatis...");
       setIsRefiningTranscript(true);
       let refineSkipped = false;
       try {
-        const refResp = await fetch("/api/refine-transcript", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            transcript: workingTranscript,
-            language: workingMeeting.language,
-          }),
-        });
-        const refData = await safeParseJsonResponse<{ refinedTranscript?: string; error?: string }>(
-          refResp,
-          "Gagal merapikan dialog pembicara."
-        );
-        if (refResp.ok && refData.refinedTranscript?.trim()) {
-          workingTranscript = refData.refinedTranscript.trim();
+        const refineSegments = splitTranscriptForRefine(workingTranscript);
+
+        const refinedParts: string[] = [];
+        for (let i = 0; i < refineSegments.length; i++) {
+          if (refineSegments.length > 1) {
+            setAutoPipelineMessage(
+              `Merapikan dialog pembicara (bagian ${i + 1}/${refineSegments.length})...`
+            );
+          }
+          const refResp = await fetch("/api/refine-transcript", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              transcript: refineSegments[i],
+              language: workingMeeting.language,
+            }),
+          });
+          const refData = await safeParseJsonResponse<{ refinedTranscript?: string; error?: string }>(
+            refResp,
+            "Gagal merapikan dialog pembicara."
+          );
+          if (refResp.ok && refData.refinedTranscript?.trim()) {
+            refinedParts.push(refData.refinedTranscript.trim());
+          } else {
+            refinedParts.push(refineSegments[i]);
+            refineSkipped = true;
+          }
+        }
+
+        if (!refineSkipped || refinedParts.some((p, idx) => p !== refineSegments[idx])) {
+          workingTranscript = refinedParts.join("\n\n");
           workingMeeting = {
             ...latestMeetingRef.current,
             updatedAtIso: new Date().toISOString(),
@@ -597,8 +662,6 @@ export function MeetingDocumentView({
           };
           onUpdateMeeting(workingMeeting);
           setTranscriptViewMode("dialog");
-        } else {
-          refineSkipped = true;
         }
       } catch {
         refineSkipped = true;
@@ -929,6 +992,29 @@ export function MeetingDocumentView({
         transcriptText={meeting.content.transcript}
         selectedLanguage={meeting.language}
         recoveredAudioUrl={recoveredAudio?.objectUrl ?? null}
+        driveAudio={
+          meeting.content.driveAudioFileId
+            ? {
+                fileId: meeting.content.driveAudioFileId,
+                fileName: meeting.content.driveAudioFileName,
+                mimeType: meeting.content.driveAudioMimeType,
+                sizeBytes: meeting.content.driveAudioSizeBytes,
+                syncedAtIso: meeting.content.driveAudioSyncedAtIso,
+              }
+            : null
+        }
+        getDriveAccessToken={getDriveAccessToken}
+        onConnectGoogleDrive={onConnectGoogleDrive}
+        onSaveDriveAudioMeta={(meta) =>
+          updateContent({
+            driveAudioFileId: meta.fileId,
+            driveAudioFileName: meta.fileName,
+            driveAudioMimeType: meta.mimeType,
+            driveAudioSizeBytes: meta.sizeBytes,
+            driveAudioSyncedAtIso: meta.syncedAtIso,
+          })
+        }
+        onOpenServerDiagnostics={onOpenServerDiagnostics}
         autoPipelineStage={autoPipelineStage}
         autoPipelineMessage={autoPipelineMessage}
         onLanguageChange={(lang) =>

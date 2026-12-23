@@ -17,6 +17,48 @@ export const MAX_DIRECT_AUDIO_BYTES = 2_200_000;
 const CHUNK_DURATION_SECONDS = 35;
 const CHUNK_SAMPLE_RATE = 16000;
 
+/**
+ * Safe browser decode cap (~60 MB compressed audio ≈ 4 hours @ 32 kbps Opus/WebM).
+ * Prevents out-of-memory browser tab crashes when decoding huge external WAV/FLAC files.
+ */
+export const MAX_DECODE_BLOB_BYTES = 60 * 1024 * 1024;
+
+export async function requestPersistentLocalStorage(): Promise<boolean> {
+  try {
+    if (typeof navigator === "undefined" || !navigator.storage?.persist) {
+      return false;
+    }
+    const already = await navigator.storage.persisted?.();
+    if (already) return true;
+    return await navigator.storage.persist();
+  } catch {
+    return false;
+  }
+}
+
+export async function getPersistentStorageStatus(): Promise<{
+  supported: boolean;
+  persisted: boolean;
+  usageBytes?: number;
+  quotaBytes?: number;
+}> {
+  if (typeof navigator === "undefined" || !navigator.storage) {
+    return { supported: false, persisted: false };
+  }
+  try {
+    const persisted = (await navigator.storage.persisted?.()) ?? false;
+    const estimate = await navigator.storage.estimate?.();
+    return {
+      supported: Boolean(navigator.storage.persist),
+      persisted,
+      usageBytes: estimate?.usage,
+      quotaBytes: estimate?.quota,
+    };
+  } catch {
+    return { supported: false, persisted: false };
+  }
+}
+
 export interface LocalRecordingEntry {
   meetingId: string;
   blob: Blob;
@@ -253,11 +295,59 @@ function computePeakRms(samples: Float32Array): number {
  * - Larger blobs are decoded locally in the browser and split into 35-second 16 kHz mono WAV
  *   chunks (~1.1 MB binary / ~1.5 MB base64 each) before calling /api/transcribe-audio.
  */
+async function transcribeChunkWithRetry(
+  audioBase64: string,
+  mimeType: string,
+  language: string,
+  label: string
+): Promise<string> {
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch("/api/transcribe-audio", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audioBase64, mimeType, language }),
+      });
+      const data = await safeParseJsonResponse<{ transcript?: string; error?: string }>(
+        resp,
+        `Gagal mentranskripsi ${label}.`
+      );
+      if (!resp.ok) {
+        const msg = data.error || `Gagal mentranskripsi ${label}.`;
+        // Do not retry configuration/auth/payload errors
+        if (
+          resp.status === 400 ||
+          resp.status === 401 ||
+          resp.status === 403 ||
+          resp.status === 413 ||
+          /GEMINI_API_KEY|API_KEY|PERMISSION_DENIED/i.test(msg)
+        ) {
+          throw new Error(msg);
+        }
+        throw new Error(msg);
+      }
+      return (data.transcript ?? "").trim();
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(`Gagal mentranskripsi ${label}.`);
+      const nonRetryable = /GEMINI_API_KEY|API_KEY|PERMISSION_DENIED|terlalu besar/i.test(
+        lastError.message
+      );
+      if (nonRetryable || attempt === 1) {
+        throw lastError;
+      }
+      await new Promise((r) => setTimeout(r, 900));
+    }
+  }
+  throw lastError ?? new Error(`Gagal mentranskripsi ${label}.`);
+}
+
 export async function transcribeBlobInChunks(
   blob: Blob,
   mimeType: string,
   language: string,
-  onProgress?: (progress: LocalAudioChunkProgress) => void
+  onProgress?: (progress: LocalAudioChunkProgress) => void,
+  onChunkTranscript?: (chunkText: string, chunkIndex: number, totalChunks: number) => void
 ): Promise<string> {
   const cleanMime = extractBaseMimeType(mimeType || blob.type || "audio/webm");
 
@@ -268,19 +358,15 @@ export async function transcribeBlobInChunks(
       message: "Mengubah rekaman audio lokal menjadi teks...",
     });
     const base64 = await blobToBase64(blob);
-    const resp = await fetch("/api/transcribe-audio", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ audioBase64: base64, mimeType: cleanMime, language }),
-    });
-    const data = await safeParseJsonResponse<{ transcript?: string; error?: string }>(
-      resp,
-      "Gagal mentranskripsi rekaman audio."
+    const text = await transcribeChunkWithRetry(base64, cleanMime, language, "rekaman audio");
+    if (text) onChunkTranscript?.(text, 1, 1);
+    return text;
+  }
+
+  if (blob.size > MAX_DECODE_BLOB_BYTES) {
+    throw new Error(
+      `Ukuran file audio (${formatBytes(blob.size)}) terlalu besar untuk dipecah sekaligus di memori browser (maks ${formatBytes(MAX_DECODE_BLOB_BYTES)}). Gunakan format terkompresi (MP3/M4A/WEBM 32 kbps) atau rekam langsung melalui aplikasi.`
     );
-    if (!resp.ok) {
-      throw new Error(data.error || "Gagal mentranskripsi rekaman audio.");
-    }
-    return (data.transcript ?? "").trim();
   }
 
   onProgress?.({
@@ -305,7 +391,7 @@ export async function transcribeBlobInChunks(
     decoded = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
   } catch {
     throw new Error(
-      "Format audio lokal ini tidak dapat dipecah otomatis oleh browser. Gunakan file MP3/WAV/M4A/WEBM yang didukung atau rekam ulang dalam sesi lebih pendek."
+      "Format audio lokal ini tidak dapat dipecah otomatis oleh browser. Gunakan file MP3/WAV/M4A/WEBM yang didukung atau rekam langsung melalui aplikasi."
     );
   } finally {
     void audioCtx.close().catch(() => {});
@@ -334,25 +420,15 @@ export async function transcribeBlobInChunks(
     }
 
     const wavBase64 = encodeMonoFloat32ToWavBase64(slice, CHUNK_SAMPLE_RATE);
-    const resp = await fetch("/api/transcribe-audio", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        audioBase64: wavBase64,
-        mimeType: "audio/wav",
-        language,
-      }),
-    });
-    const data = await safeParseJsonResponse<{ transcript?: string; error?: string }>(
-      resp,
-      `Gagal mentranskripsi bagian ${idx + 1}/${totalChunks}.`
+    const text = await transcribeChunkWithRetry(
+      wavBase64,
+      "audio/wav",
+      language,
+      `bagian ${idx + 1}/${totalChunks}`
     );
-    if (!resp.ok) {
-      throw new Error(data.error || `Gagal mentranskripsi bagian ${idx + 1}/${totalChunks}.`);
-    }
-    const text = (data.transcript ?? "").trim();
     if (text) {
       transcripts.push(text);
+      onChunkTranscript?.(text, idx + 1, totalChunks);
     }
   }
 

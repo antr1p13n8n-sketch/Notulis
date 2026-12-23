@@ -97,6 +97,11 @@ export interface MeetingDecryptedContent {
   analysis?: MeetingRecordingAnalysis;
   notulisKit?: NotulisKitData;
   decisionGraph?: MeetingDecisionGraph;
+  driveAudioFileId?: string;
+  driveAudioFileName?: string;
+  driveAudioMimeType?: string;
+  driveAudioSizeBytes?: number;
+  driveAudioSyncedAtIso?: string;
 }
 
 export interface MeetingNoteRecord {

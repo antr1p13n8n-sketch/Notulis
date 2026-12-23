@@ -122,9 +122,9 @@ export async function appendDraftAudioChunk(
         const base = existing ?? fallbackMeta;
         if (!base) return;
         const prevChunks = existing?.audioChunks ?? [];
-        // Keep up to 7200 chunks (~2 hours at 1s/chunk) locally in IndexedDB
+        // Keep up to 14400 chunks (~4 hours at 1s/chunk) locally in IndexedDB for 3-hour+ meetings
         const nextChunks =
-          prevChunks.length >= 7200 ? [...prevChunks.slice(1), chunk] : [...prevChunks, chunk];
+          prevChunks.length >= 14400 ? [...prevChunks.slice(1), chunk] : [...prevChunks, chunk];
         const updated: LocalDraftSnapshot = {
           ...base,
           wasRecording: true,

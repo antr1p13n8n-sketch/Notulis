@@ -311,3 +311,212 @@ export async function backupEncryptedVaultToDrive(
     webViewLink: file.webViewLink || `https://drive.google.com/file/d/${file.id}/view`,
   };
 }
+
+const DRIVE_UPLOAD_CHUNK_BYTES = 5 * 1024 * 1024; // 5 MB (multiple of 256 KB required by Google Drive)
+
+/**
+ * Resumable direct browser-to-Google-Drive upload for large (3+ hour) meeting recordings.
+ * Completely bypasses Vercel's 4.5 MB serverless body limit.
+ */
+export async function uploadAudioToDriveResumable(
+  accessToken: string,
+  blob: Blob,
+  fileName: string,
+  mimeType: string,
+  existingFileId?: string,
+  onProgress?: (percent: number) => void
+): Promise<{
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  webViewLink: string;
+}> {
+  const safeMime = (mimeType || blob.type || "audio/webm").split(";")[0].trim() || "audio/webm";
+  const safeName = fileName.trim() || `Notulis-Rekaman-${Date.now()}.webm`;
+
+  const initUrl = existingFileId
+    ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingFileId)}?uploadType=resumable&fields=id,name,mimeType,size,webViewLink`
+    : `https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,webViewLink`;
+
+  const initMethod = existingFileId ? "PATCH" : "POST";
+
+  let initRes = await fetch(initUrl, {
+    method: initMethod,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json; charset=UTF-8",
+      "X-Upload-Content-Type": safeMime,
+      "X-Upload-Content-Length": String(blob.size),
+    },
+    body: JSON.stringify({
+      name: safeName,
+      mimeType: safeMime,
+      description: "Rekaman audio rapat dari aplikasi Notulis (sinkronisasi antarperangkat).",
+    }),
+  });
+
+  // If old Drive file was deleted manually, create a new one cleanly
+  if (initRes.status === 404 && existingFileId) {
+    initRes = await fetch(
+      "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,webViewLink",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json; charset=UTF-8",
+          "X-Upload-Content-Type": safeMime,
+          "X-Upload-Content-Length": String(blob.size),
+        },
+        body: JSON.stringify({
+          name: safeName,
+          mimeType: safeMime,
+          description: "Rekaman audio rapat dari aplikasi Notulis (sinkronisasi antarperangkat).",
+        }),
+      }
+    );
+  }
+
+  if (!initRes.ok) {
+    if (initRes.status === 401) {
+      throw new Error("Sesi Google Drive berakhir. Klik ulang Hubungkan Google Drive lalu coba lagi.");
+    }
+    if (initRes.status === 403) {
+      throw new Error(
+        "Akses Google Drive belum diizinkan atau Google Drive API belum aktif di proyek Google Cloud Anda."
+      );
+    }
+    const errText = await initRes.text().catch(() => "");
+    throw new Error(`Gagal memulai unggah audio ke Google Drive (${initRes.status}): ${errText}`);
+  }
+
+  const sessionUri = initRes.headers.get("Location");
+  if (!sessionUri) {
+    throw new Error("Google Drive tidak mengembalikan tautan sesi unggah.");
+  }
+
+  const totalSize = blob.size;
+  let offset = 0;
+  let uploadedFile: { id?: string; name?: string; mimeType?: string; webViewLink?: string } | null = null;
+
+  onProgress?.(0);
+  while (offset < totalSize) {
+    const end = Math.min(totalSize, offset + DRIVE_UPLOAD_CHUNK_BYTES);
+    const chunk = blob.slice(offset, end);
+    const contentRange = `bytes ${offset}-${end - 1}/${totalSize}`;
+
+    const putRes = await fetch(sessionUri, {
+      method: "PUT",
+      headers: {
+        "Content-Type": safeMime,
+        "Content-Range": contentRange,
+      },
+      body: chunk,
+    });
+
+    if (putRes.status === 308) {
+      const rangeHeader = putRes.headers.get("Range");
+      if (rangeHeader) {
+        const match = rangeHeader.match(/bytes=0-(\d+)/);
+        offset = match ? Number(match[1]) + 1 : end;
+      } else {
+        offset = end;
+      }
+      onProgress?.(Math.min(99, Math.round((offset / totalSize) * 100)));
+      continue;
+    }
+
+    if (putRes.ok) {
+      uploadedFile = (await putRes.json()) as {
+        id?: string;
+        name?: string;
+        mimeType?: string;
+        webViewLink?: string;
+      };
+      onProgress?.(100);
+      break;
+    }
+
+    const errText = await putRes.text().catch(() => "");
+    throw new Error(`Gagal mengunggah bagian audio ke Google Drive (${putRes.status}): ${errText}`);
+  }
+
+  if (!uploadedFile?.id) {
+    throw new Error("Unggah audio selesai tetapi ID berkas Google Drive tidak diterima.");
+  }
+
+  return {
+    fileId: uploadedFile.id,
+    fileName: uploadedFile.name || safeName,
+    mimeType: uploadedFile.mimeType || safeMime,
+    sizeBytes: totalSize,
+    webViewLink:
+      uploadedFile.webViewLink || `https://drive.google.com/file/d/${uploadedFile.id}/view`,
+  };
+}
+
+export async function downloadAudioFromDrive(
+  accessToken: string,
+  fileId: string,
+  mimeType?: string,
+  onProgress?: (percent: number) => void
+): Promise<Blob> {
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    {
+      headers: formatAuthHeaders(accessToken),
+    }
+  );
+
+  if (!res.ok) {
+    if (res.status === 401) {
+      throw new Error("Sesi Google Drive berakhir. Hubungkan ulang Google Drive lalu coba lagi.");
+    }
+    if (res.status === 404) {
+      throw new Error("File rekaman tidak ditemukan di Google Drive (mungkin sudah dihapus).");
+    }
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Gagal mengunduh audio dari Google Drive (${res.status}): ${errText}`);
+  }
+
+  const totalBytes = Number(res.headers.get("content-length") || 0);
+  if (!res.body || !totalBytes) {
+    const blob = await res.blob();
+    onProgress?.(100);
+    return mimeType ? new Blob([blob], { type: mimeType }) : blob;
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let loaded = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      chunks.push(value);
+      loaded += value.byteLength;
+      onProgress?.(Math.min(99, Math.round((loaded / totalBytes) * 100)));
+    }
+  }
+
+  onProgress?.(100);
+  const parts = chunks.map((c) => c.slice().buffer as ArrayBuffer);
+  return new Blob(parts, { type: mimeType || "audio/webm" });
+}
+
+export async function deleteAudioFromDrive(
+  accessToken: string,
+  fileId: string
+): Promise<void> {
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`,
+    {
+      method: "DELETE",
+      headers: formatAuthHeaders(accessToken),
+    }
+  );
+  if (!res.ok && res.status !== 404) {
+    throw new Error(`Gagal menghapus rekaman dari Google Drive (${res.status}).`);
+  }
+}

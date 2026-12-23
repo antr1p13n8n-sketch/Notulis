@@ -966,6 +966,17 @@ export default function App() {
     }
   };
 
+  const handleConnectGoogleDrive = async (): Promise<string | null> => {
+    try {
+      const result = await signInWithGoogleWorkspace({ includeWorkspaceScopes: true });
+      setHasWorkspaceToken(Boolean(result.accessToken));
+      return result.accessToken;
+    } catch (err) {
+      setSmartAlertBanner(formatFirebaseAuthError(err));
+      return null;
+    }
+  };
+
   const loadCalendarEvents = async (tokenOverride?: string) => {
     const token = tokenOverride ?? getWorkspaceAccessToken();
     if (!token) return;
@@ -1494,11 +1505,27 @@ export default function App() {
           localBlob,
           localMime,
           meeting.language,
-          (prog) => setSmartAlertBanner(prog.message)
+          (prog) => setSmartAlertBanner(prog.message),
+          (chunkText) => {
+            if (!chunkText) return;
+            workingTranscript = workingTranscript
+              ? `${workingTranscript}\n${chunkText}`
+              : chunkText;
+            const partialMeeting: MeetingNoteRecord = {
+              ...meeting,
+              updatedAtIso: new Date().toISOString(),
+              content: { ...meeting.content, transcript: workingTranscript },
+            };
+            setMeetings((prev) =>
+              prev.map((m) => (m.id === meeting.id ? partialMeeting : m))
+            );
+          }
         );
         setSmartAlertBanner(null);
-        if (chunkedText) {
+        if (chunkedText && workingTranscript.length < chunkedText.length) {
           workingTranscript = chunkedText;
+        }
+        if (workingTranscript) {
           const updatedMeeting: MeetingNoteRecord = {
             ...meeting,
             updatedAtIso: new Date().toISOString(),
@@ -2295,6 +2322,9 @@ export default function App() {
                   onUpdateMeeting={handleUpdateMeeting}
                   onSummarizeAi={handleSummarizeAi}
                   onAnalyzeRecording={handleAnalyzeRecording}
+                  getDriveAccessToken={getWorkspaceAccessToken}
+                  onConnectGoogleDrive={handleConnectGoogleDrive}
+                  onOpenServerDiagnostics={() => setActiveNav("backup")}
                   onExportGoogleDocs={handleExportGoogleDocs}
                   onSyncToCalendar={handleSyncToCalendar}
                   onDeleteMeeting={handleDeleteMeeting}

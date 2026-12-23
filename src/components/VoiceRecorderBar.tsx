@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Cloud,
+  CloudDownload,
+  CloudUpload,
   Download,
   Globe,
   HardDrive,
@@ -19,16 +22,29 @@ import { SUPPORTED_LANGUAGES, type ConfirmDialogRequest } from "../types/meeting
 import { releaseScreenWakeLock, requestScreenWakeLock } from "../lib/backgroundRunner";
 import { extractBaseMimeType, safeParseJsonResponse } from "../lib/safeFetchJson";
 import {
+  downloadAudioFromDrive,
+  uploadAudioToDriveResumable,
+} from "../lib/googleWorkspace";
+import {
   MAX_DIRECT_AUDIO_BYTES,
   blobToBase64,
   buildRecordingFileName,
   deleteLocalRecording,
   formatBytes,
   getLocalRecording,
+  requestPersistentLocalStorage,
   saveLocalRecording,
   transcribeBlobInChunks,
 } from "../lib/localAudioStore";
 import type { CapturedAudioPayload } from "./RecordingAnalysisPanel";
+
+export interface DriveAudioMeta {
+  fileId: string;
+  fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  syncedAtIso?: string;
+}
 
 interface VoiceRecorderBarProps {
   meetingId?: string;
@@ -37,6 +53,11 @@ interface VoiceRecorderBarProps {
   transcriptText?: string;
   selectedLanguage: string;
   recoveredAudioUrl?: string | null;
+  driveAudio?: DriveAudioMeta | null;
+  getDriveAccessToken?: () => string | null;
+  onConnectGoogleDrive?: () => Promise<string | null>;
+  onSaveDriveAudioMeta?: (meta: DriveAudioMeta) => void;
+  onOpenServerDiagnostics?: () => void;
   autoPipelineStage?: "idle" | "refining" | "summarizing" | "done" | "error";
   autoPipelineMessage?: string | null;
   onLanguageChange: (lang: string) => void;
@@ -213,6 +234,11 @@ export function VoiceRecorderBar({
   transcriptText = "",
   selectedLanguage,
   recoveredAudioUrl,
+  driveAudio,
+  getDriveAccessToken,
+  onConnectGoogleDrive,
+  onSaveDriveAudioMeta,
+  onOpenServerDiagnostics,
   autoPipelineStage = "idle",
   autoPipelineMessage = null,
   onLanguageChange,
@@ -240,6 +266,9 @@ export function VoiceRecorderBar({
   });
   const [isUploadingAudio, setIsUploadingAudio] = useState(false);
   const [uploadProgressMsg, setUploadProgressMsg] = useState<string | null>(null);
+  const [driveSyncState, setDriveSyncState] = useState<"idle" | "uploading" | "downloading">("idle");
+  const [driveSyncPercent, setDriveSyncPercent] = useState<number>(0);
+  const [driveSyncError, setDriveSyncError] = useState<string | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [interimText, setInterimText] = useState("");
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -417,6 +446,9 @@ export function VoiceRecorderBar({
     });
     setLocalAudioMeta(null);
     setUploadProgressMsg(null);
+    setDriveSyncError(null);
+    setDriveSyncState("idle");
+    setDriveSyncPercent(0);
 
     if (!meetingId) return;
     void getLocalRecording(meetingId).then(async (entry) => {
@@ -488,22 +520,50 @@ export function VoiceRecorderBar({
       }
       try {
         const wavBase64 = encodeFloat32ChunksToWavBase64(chunks, TARGET_SAMPLE_RATE);
-        const response = await fetch("/api/transcribe-audio", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            audioBase64: wavBase64,
-            mimeType: "audio/wav",
-            language: selectedLangRef.current,
-          }),
-        });
-        const data = await safeParseJsonResponse<{ transcript?: string; error?: string }>(
-          response,
-          "Gagal mentranskripsi potongan audio."
-        );
-        if (!response.ok) {
+        let data: { transcript?: string; error?: string } | null = null;
+        let lastRespOk = false;
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const response = await fetch("/api/transcribe-audio", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                audioBase64: wavBase64,
+                mimeType: "audio/wav",
+                language: selectedLangRef.current,
+              }),
+            });
+            data = await safeParseJsonResponse<{ transcript?: string; error?: string }>(
+              response,
+              "Gagal mentranskripsi potongan audio."
+            );
+            lastRespOk = response.ok;
+            if (response.ok) break;
+            if (
+              response.status === 400 ||
+              response.status === 401 ||
+              response.status === 403 ||
+              response.status === 413 ||
+              /GEMINI_API_KEY|API_KEY|PERMISSION_DENIED/i.test(data.error || "")
+            ) {
+              break;
+            }
+          } catch (attemptErr) {
+            const msg = attemptErr instanceof Error ? attemptErr.message : "";
+            if (
+              attempt === 1 ||
+              /GEMINI_API_KEY|API_KEY|PERMISSION_DENIED|terlalu besar/i.test(msg)
+            ) {
+              throw attemptErr;
+            }
+          }
+          await new Promise((r) => setTimeout(r, 800));
+        }
+
+        if (!lastRespOk) {
           if (
-            data.error &&
+            data?.error &&
             /API_KEY|GEMINI_API_KEY|PERMISSION_DENIED|server|terlalu besar|timeout/i.test(
               data.error
             ) &&
@@ -520,7 +580,7 @@ export function VoiceRecorderBar({
               : prev
           );
         }
-        if (data.transcript?.trim() && isMountedRef.current) {
+        if (data?.transcript?.trim() && isMountedRef.current) {
           onAppendRef.current(data.transcript.trim());
         }
       } catch (err) {
@@ -939,8 +999,10 @@ export function VoiceRecorderBar({
 
       streamRef.current = recordingStream;
       void requestScreenWakeLock();
+      void requestPersistentLocalStorage();
 
-      // Capture full audio recording via MediaRecorder for playback, AI evaluation & auto-summary
+      // Capture full audio recording via MediaRecorder at compact 32 kbps voice bitrate
+      // (~14 MB/hour -> ~43 MB for a full 3-hour meeting, clear speech & safe for Drive/mobile)
       recordedChunksRef.current = [];
       if (typeof MediaRecorder !== "undefined") {
         const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
@@ -948,9 +1010,16 @@ export function VoiceRecorderBar({
           : MediaRecorder.isTypeSupported("audio/webm")
           ? "audio/webm"
           : "";
-        const recorder = mimeType
-          ? new MediaRecorder(recordingStream, { mimeType })
-          : new MediaRecorder(recordingStream);
+        let recorder: MediaRecorder;
+        try {
+          recorder = mimeType
+            ? new MediaRecorder(recordingStream, { mimeType, audioBitsPerSecond: 32_000 })
+            : new MediaRecorder(recordingStream, { audioBitsPerSecond: 32_000 });
+        } catch {
+          recorder = mimeType
+            ? new MediaRecorder(recordingStream, { mimeType })
+            : new MediaRecorder(recordingStream);
+        }
         recorder.ondataavailable = (ev) => {
           if (ev.data.size > 0) {
             recordedChunksRef.current.push(ev.data);
@@ -1177,17 +1246,167 @@ export function VoiceRecorderBar({
         selectedLanguage,
         (prog) => {
           if (isMountedRef.current) setUploadProgressMsg(prog.message);
+        },
+        (chunkText) => {
+          if (isMountedRef.current && chunkText) {
+            onAppendTranscript(chunkText);
+          }
         }
       );
 
-      if (transcript && isMountedRef.current) {
-        onAppendTranscript(transcript);
-      }
+      void transcript;
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : "Gagal memproses file audio.");
     } finally {
       setIsUploadingAudio(false);
       setUploadProgressMsg(null);
+    }
+  };
+
+  const handleUploadAudioToDrive = async () => {
+    if (!localAudioMeta || driveSyncState !== "idle") return;
+    setDriveSyncError(null);
+    setDriveSyncPercent(0);
+    setDriveSyncState("uploading");
+
+    try {
+      let token = getDriveAccessToken?.() ?? null;
+      if (!token && onConnectGoogleDrive) {
+        token = await onConnectGoogleDrive();
+      }
+      if (!token) {
+        throw new Error(
+          "Akses Google Drive diperlukan untuk menyinkronkan audio antarperangkat."
+        );
+      }
+
+      const safeTitle = (titleRef.current || "Rapat")
+        .replace(/[^\w\s-]/g, "")
+        .trim()
+        .slice(0, 48);
+      const driveFileName = safeTitle
+        ? `Notulis - ${safeTitle}.${localAudioMeta.fileName.split(".").pop() || "webm"}`
+        : localAudioMeta.fileName;
+
+      const uploaded = await uploadAudioToDriveResumable(
+        token,
+        localAudioMeta.blob,
+        driveFileName,
+        localAudioMeta.mimeType,
+        driveAudio?.fileId,
+        (pct) => {
+          if (isMountedRef.current) setDriveSyncPercent(pct);
+        }
+      );
+
+      onSaveDriveAudioMeta?.({
+        fileId: uploaded.fileId,
+        fileName: uploaded.fileName,
+        mimeType: uploaded.mimeType,
+        sizeBytes: uploaded.sizeBytes,
+        syncedAtIso: new Date().toISOString(),
+      });
+    } catch (err) {
+      if (isMountedRef.current) {
+        setDriveSyncError(
+          err instanceof Error
+            ? err.message
+            : "Gagal mengunggah rekaman audio ke Google Drive."
+        );
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setDriveSyncState("idle");
+        setDriveSyncPercent(0);
+      }
+    }
+  };
+
+  const handleDownloadAudioFromDrive = async () => {
+    if (!driveAudio?.fileId || driveSyncState !== "idle") return;
+    setDriveSyncError(null);
+    setDriveSyncPercent(0);
+    setDriveSyncState("downloading");
+
+    try {
+      let token = getDriveAccessToken?.() ?? null;
+      if (!token && onConnectGoogleDrive) {
+        token = await onConnectGoogleDrive();
+      }
+      if (!token) {
+        throw new Error(
+          "Hubungkan Google Drive terlebih dahulu untuk mengambil audio dari perangkat lain."
+        );
+      }
+
+      const downloadedBlob = await downloadAudioFromDrive(
+        token,
+        driveAudio.fileId,
+        driveAudio.mimeType || "audio/webm",
+        (pct) => {
+          if (isMountedRef.current) setDriveSyncPercent(pct);
+        }
+      );
+
+      const mimeType = extractBaseMimeType(
+        driveAudio.mimeType || downloadedBlob.type || "audio/webm"
+      );
+      const fileName = driveAudio.fileName || buildRecordingFileName(mimeType);
+      const objUrl = URL.createObjectURL(downloadedBlob);
+
+      setRecordedAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return objUrl;
+      });
+      setLocalAudioMeta({
+        fileName,
+        sizeBytes: downloadedBlob.size,
+        mimeType,
+        blob: downloadedBlob,
+      });
+
+      const activeMeetingId = meetingIdRef.current;
+      if (activeMeetingId) {
+        await saveLocalRecording({
+          meetingId: activeMeetingId,
+          blob: downloadedBlob,
+          mimeType,
+          fileName,
+          sizeBytes: downloadedBlob.size,
+          durationSeconds: durationRef.current,
+          savedAtIso: new Date().toISOString(),
+        });
+      }
+
+      let smallBase64: string | undefined;
+      if (downloadedBlob.size <= MAX_DIRECT_AUDIO_BYTES) {
+        try {
+          smallBase64 = await blobToBase64(downloadedBlob);
+        } catch {
+          smallBase64 = undefined;
+        }
+      }
+      onAudioCapturedRef.current?.({
+        base64: smallBase64,
+        blob: downloadedBlob,
+        mimeType,
+        fileName,
+        sizeBytes: downloadedBlob.size,
+        isLocalOnly: true,
+      });
+    } catch (err) {
+      if (isMountedRef.current) {
+        setDriveSyncError(
+          err instanceof Error
+            ? err.message
+            : "Gagal mengambil rekaman audio dari Google Drive."
+        );
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setDriveSyncState("idle");
+        setDriveSyncPercent(0);
+      }
     }
   };
 
@@ -1486,52 +1705,124 @@ export function VoiceRecorderBar({
       )}
 
       {(recordedAudioUrl || recoveredAudioUrl) && !isRecording && (
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800/80 text-xs text-slate-600 dark:text-slate-400">
-          <div className="flex flex-wrap items-center gap-3 min-w-0">
-            <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
-              <HardDrive className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              {localAudioMeta
-                ? `Tersimpan lokal di perangkat (${formatBytes(localAudioMeta.sizeBytes)})`
-                : recordedAudioUrl
-                  ? "Putar Ulang Rekaman Lokal:"
-                  : "Rekaman Suara Dipulihkan:"}
-            </span>
-            <audio
-              controls
-              src={recordedAudioUrl ?? recoveredAudioUrl ?? undefined}
-              className="h-8 max-w-full"
-            />
-          </div>
+        <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800/80 text-xs text-slate-600 dark:text-slate-400">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5 min-w-0 w-full sm:w-auto">
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
+                <HardDrive className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                {localAudioMeta
+                  ? `Tersimpan lokal (${formatBytes(localAudioMeta.sizeBytes)})`
+                  : recordedAudioUrl
+                    ? "Rekaman Lokal:"
+                    : "Rekaman Dipulihkan:"}
+              </span>
+              <audio
+                controls
+                src={recordedAudioUrl ?? recoveredAudioUrl ?? undefined}
+                className="h-9 w-full sm:w-64 max-w-full"
+              />
+            </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={handleDownloadLocalAudio}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
-              title="Unduh file rekaman audio ke perangkat"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Unduh Audio
-            </button>
-            {localAudioMeta && (
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              {localAudioMeta && onSaveDriveAudioMeta && (
+                <button
+                  type="button"
+                  onClick={() => void handleUploadAudioToDrive()}
+                  disabled={driveSyncState !== "idle"}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 sm:py-1.5 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50/80 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 transition-colors cursor-pointer disabled:opacity-60 font-medium"
+                  title="Simpan audio ke Google Drive agar bisa dibuka di HP & PC lain"
+                >
+                  {driveSyncState === "uploading" ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CloudUpload className="w-3.5 h-3.5" />
+                  )}
+                  {driveSyncState === "uploading"
+                    ? `Mengunggah ${driveSyncPercent}%`
+                    : driveAudio?.fileId
+                      ? "Tersinkron Drive"
+                      : "Simpan ke Drive"}
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={handleDeleteLocalAudio}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900/70 bg-rose-50/70 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50 transition-colors cursor-pointer"
-                title="Hapus file rekaman lokal untuk menghemat ruang perangkat"
+                onClick={handleDownloadLocalAudio}
+                className="inline-flex items-center gap-1 px-3 py-2 sm:py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                title="Unduh file rekaman audio ke perangkat"
               >
-                <Trash2 className="w-3.5 h-3.5" />
-                Hapus Lokal
+                <Download className="w-3.5 h-3.5" />
+                Unduh Audio
               </button>
-            )}
+              {localAudioMeta && (
+                <button
+                  type="button"
+                  onClick={handleDeleteLocalAudio}
+                  className="inline-flex items-center gap-1 px-3 py-2 sm:py-1.5 rounded-lg border border-rose-200 dark:border-rose-900/70 bg-rose-50/70 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50 transition-colors cursor-pointer"
+                  title="Hapus file rekaman lokal untuk menghemat ruang perangkat"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Hapus Lokal
+                </button>
+              )}
+            </div>
           </div>
+
+          {driveSyncError && (
+            <p className="text-xs text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-lg px-3 py-1.5">
+              {driveSyncError}
+            </p>
+          )}
+        </div>
+      )}
+
+      {!recordedAudioUrl && !recoveredAudioUrl && !isRecording && driveAudio?.fileId && (
+        <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800/80 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl bg-sky-50/70 dark:bg-sky-950/35 border border-sky-200/80 dark:border-sky-800/60">
+            <div className="flex items-center gap-2 text-sky-800 dark:text-sky-200 min-w-0">
+              <Cloud className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                Rekaman tersedia di Google Drive
+                {driveAudio.sizeBytes ? ` (${formatBytes(driveAudio.sizeBytes)})` : ""} — ambil untuk diputar di perangkat ini.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleDownloadAudioFromDrive()}
+              disabled={driveSyncState !== "idle"}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-medium transition-colors cursor-pointer disabled:opacity-60 shrink-0"
+            >
+              {driveSyncState === "downloading" ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <CloudDownload className="w-3.5 h-3.5" />
+              )}
+              {driveSyncState === "downloading"
+                ? `Mengunduh ${driveSyncPercent}%`
+                : "Ambil dari Drive"}
+            </button>
+          </div>
+          {driveSyncError && (
+            <p className="text-xs text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-lg px-3 py-1.5">
+              {driveSyncError}
+            </p>
+          )}
         </div>
       )}
 
       {statusError && (
-        <p className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
-          {statusError}
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2">
+          <span>{statusError}</span>
+          {onOpenServerDiagnostics && /GEMINI_API_KEY|API_KEY|Server API/i.test(statusError) && (
+            <button
+              type="button"
+              onClick={onOpenServerDiagnostics}
+              className="px-2.5 py-1 rounded-md bg-white dark:bg-slate-900 border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 font-medium hover:bg-red-100 dark:hover:bg-red-900/40 cursor-pointer shrink-0"
+            >
+              Cek Status Server AI
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

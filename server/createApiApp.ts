@@ -9,10 +9,17 @@ let cachedAi: GoogleGenAI | null = null;
 let cachedAudioAi: GoogleGenAI | null = null;
 let cachedLiveAi: GoogleGenAI | null = null;
 
+function resolveGeminiApiKey(): string | null {
+  const key = process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || "";
+  return key || null;
+}
+
 function requireGeminiApiKey(): string {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = resolveGeminiApiKey();
   if (!apiKey) {
-    throw new Error("GEMINI_API_KEY tidak ditemukan di konfigurasi server.");
+    throw new Error(
+      "GEMINI_API_KEY tidak ditemukan di konfigurasi server. Pastikan variabel GEMINI_API_KEY sudah ditambahkan di Vercel (Environment: Production) lalu lakukan Redeploy."
+    );
   }
   return apiKey;
 }
@@ -153,6 +160,8 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
     res.json({
       ok: true,
       runtime: isServerless ? "vercel-serverless" : "node-server",
+      hasGeminiKey: Boolean(resolveGeminiApiKey()),
+      vercelEnv: isServerless ? process.env.VERCEL_ENV || "unknown" : "local",
       timestamp: new Date().toISOString(),
     });
   });
