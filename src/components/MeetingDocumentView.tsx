@@ -29,6 +29,7 @@ import { SUPPORTED_LANGUAGES } from "../types/meeting";
 import { exportMeetingToPdf, exportMeetingsToCsv } from "../lib/exporters";
 import { safeParseJsonResponse } from "../lib/safeFetchJson";
 import { getLocalRecording, transcribeBlobInChunks } from "../lib/localAudioStore";
+import { splitTranscriptForRefine } from "../lib/transcriptUtils";
 import { VoiceRecorderBar } from "./VoiceRecorderBar";
 import { MeetingCopilotPanel } from "./MeetingCopilotPanel";
 import { NotulisStudioPanel } from "./NotulisStudioPanel";
@@ -437,29 +438,6 @@ export function MeetingDocumentView({
       variant: "danger",
       onConfirm: () => updateContent({ transcript: "" }),
     });
-  };
-
-  const splitTranscriptForRefine = (text: string): string[] => {
-    const MAX_REFINE_CHARS = 15_000;
-    if (text.length <= 18_000) return [text];
-    const parts: string[] = [];
-    let cursor = 0;
-    while (cursor < text.length) {
-      let end = Math.min(text.length, cursor + MAX_REFINE_CHARS);
-      if (end < text.length) {
-        const nlIdx = text.lastIndexOf("\n", end);
-        if (nlIdx > cursor + MAX_REFINE_CHARS * 0.5) {
-          end = nlIdx;
-        } else {
-          const spIdx = text.lastIndexOf(" ", end);
-          if (spIdx > cursor + MAX_REFINE_CHARS * 0.5) end = spIdx;
-        }
-      }
-      const part = text.slice(cursor, end).trim();
-      if (part) parts.push(part);
-      cursor = end;
-    }
-    return parts;
   };
 
   const handleRefineTranscript = async () => {

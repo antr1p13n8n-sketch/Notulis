@@ -69,6 +69,10 @@ interface VoiceRecorderBarProps {
   onCleanRecordingStop?: () => void;
   onAutoSummarizeAfterStop?: (audio: CapturedAudioPayload | null) => void;
   onRequestConfirm?: (req: ConfirmDialogRequest) => void;
+  layout?: "full" | "compact";
+  autoStartNonce?: number;
+  forceAutoSummarize?: boolean;
+  stopLabel?: string;
 }
 
 type CaptureEngineMode = "idle" | "connecting" | "live" | "adaptive";
@@ -250,6 +254,10 @@ export function VoiceRecorderBar({
   onCleanRecordingStop,
   onAutoSummarizeAfterStop,
   onRequestConfirm,
+  layout = "full",
+  autoStartNonce = 0,
+  forceAutoSummarize = false,
+  stopLabel,
 }: VoiceRecorderBarProps) {
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
@@ -318,6 +326,8 @@ export function VoiceRecorderBar({
   const lastMiniSummaryTimeRef = useRef(0);
   const pendingAutoSummarizeRef = useRef(false);
   const autoSummarizeOnStopRef = useRef(autoSummarizeOnStop);
+  const forceAutoSummarizeRef = useRef(forceAutoSummarize);
+  const lastHandledAutoStartRef = useRef<number>(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const canCaptureTabAudio =
@@ -367,6 +377,9 @@ export function VoiceRecorderBar({
   useEffect(() => {
     durationRef.current = meetingDurationSeconds;
   }, [meetingDurationSeconds]);
+  useEffect(() => {
+    forceAutoSummarizeRef.current = forceAutoSummarize;
+  }, [forceAutoSummarize]);
   useEffect(() => {
     autoSummarizeOnStopRef.current = autoSummarizeOnStop;
     try {
@@ -724,7 +737,8 @@ export function VoiceRecorderBar({
 
   const handleUserStopRecording = () => {
     const shouldAutoSummarize =
-      autoSummarizeOnStopRef.current && Boolean(onAutoSummarizeRef.current);
+      (forceAutoSummarizeRef.current || autoSummarizeOnStopRef.current) &&
+      Boolean(onAutoSummarizeRef.current);
     pendingAutoSummarizeRef.current = shouldAutoSummarize;
     const hadRecorder = Boolean(
       mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive"
@@ -1188,6 +1202,17 @@ export function VoiceRecorderBar({
     }
   };
 
+  // Trigger instant recording once per autoStartNonce (used by Quick Record Mode)
+  useEffect(() => {
+    if (!autoStartNonce || autoStartNonce <= 0) return;
+    if (lastHandledAutoStartRef.current === autoStartNonce) return;
+    lastHandledAutoStartRef.current = autoStartNonce;
+    if (!isRecordingActiveRef.current) {
+      void startLiveRecording();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoStartNonce]);
+
   const handleAudioFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -1448,8 +1473,172 @@ export function VoiceRecorderBar({
     }
   };
 
+  const isCompact = layout === "compact";
+
   return (
-    <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-4 space-y-3">
+    <div
+      className={
+        isCompact
+          ? "bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-3xl p-6 sm:p-8 space-y-5 shadow-xs"
+          : "bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-4 space-y-3"
+      }
+    >
+      {isCompact ? (
+        <div className="space-y-5">
+          {/* Hidden audio upload input for quick import option */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="audio/*"
+            onChange={handleAudioFileUpload}
+            className="hidden"
+          />
+
+          <div className="flex flex-col items-center text-center space-y-4">
+            {/* Live status badge */}
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300">
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  isConnecting
+                    ? "bg-sky-500 animate-pulse"
+                    : isRecording && !isPaused
+                      ? "bg-rose-500 animate-pulse"
+                      : isPaused
+                        ? "bg-amber-500"
+                        : "bg-emerald-500"
+                }`}
+              />
+              {isConnecting
+                ? "Menyiapkan mikrofon..."
+                : isRecording && isPaused
+                  ? "Rekaman dijeda"
+                  : isRecording
+                    ? engineMode === "live"
+                      ? "Sedang merekam · Langsung"
+                      : "Sedang merekam · AI Adaptif"
+                    : "Siap merekam"}
+            </div>
+
+            {/* Timer + Spectrum when active, or big circular mic trigger when idle */}
+            {!isRecording && !isConnecting ? (
+              <div className="flex flex-col items-center gap-3 py-2">
+                <button
+                  type="button"
+                  onClick={startLiveRecording}
+                  className="group relative w-24 h-24 sm:w-28 sm:h-28 rounded-full bg-gradient-to-br from-rose-500 via-red-500 to-indigo-600 text-white shadow-lg shadow-rose-500/25 hover:scale-105 active:scale-95 transition-all flex items-center justify-center cursor-pointer"
+                  aria-label="Mulai rekam sekarang"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-full bg-rose-500/25 group-hover:scale-110 transition-transform"
+                  />
+                  <Mic className="w-10 h-10 sm:w-11 sm:h-11 relative z-10" />
+                </button>
+                <p className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                  Ketuk untuk mulai merekam
+                </p>
+              </div>
+            ) : (
+              <div className="w-full max-w-md space-y-4 py-1">
+                <div className="text-4xl sm:text-5xl font-mono font-bold tracking-tight text-slate-900 dark:text-slate-100 tabular-nums">
+                  {isConnecting ? "--:--" : formatClock(elapsedSeconds)}
+                </div>
+
+                <div
+                  className="flex items-end justify-center gap-1 h-12"
+                  aria-hidden="true"
+                >
+                  {audioLevels.map((lvl, idx) => (
+                    <span
+                      key={idx}
+                      style={{ height: `${Math.max(14, lvl)}%` }}
+                      className={`w-1.5 rounded-full transition-all duration-75 ${
+                        isPaused
+                          ? "bg-slate-300 dark:bg-slate-700"
+                          : SPECTRUM_BAR_COLORS[idx % SPECTRUM_BAR_COLORS.length]
+                      }`}
+                    />
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={togglePause}
+                    disabled={isConnecting}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-colors min-w-[128px] cursor-pointer disabled:opacity-50"
+                  >
+                    {isPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                    {isPaused ? "Lanjutkan" : "Jeda"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleUserStopRecording}
+                    className="inline-flex items-center justify-center gap-2 px-6 py-3 text-sm font-semibold rounded-2xl bg-gradient-to-r from-rose-600 via-red-600 to-indigo-600 text-white shadow-md shadow-rose-500/20 hover:brightness-110 transition-all min-w-[168px] cursor-pointer"
+                  >
+                    <Square className="w-4 h-4 fill-current" />
+                    {stopLabel || "Selesai & Ringkas"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Minimal inline options */}
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1 text-xs">
+              <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200">
+                <Globe className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span className="sr-only">Pilih Bahasa Transkripsi</span>
+                <select
+                  value={selectedLanguage}
+                  onChange={(e) => onLanguageChange(e.target.value)}
+                  disabled={isRecording || isConnecting}
+                  className="bg-transparent text-xs font-medium focus:outline-none cursor-pointer disabled:opacity-60"
+                >
+                  {SUPPORTED_LANGUAGES.map((lang) => (
+                    <option key={lang.code} value={lang.code} className="bg-white dark:bg-slate-900">
+                      {lang.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {canCaptureTabAudio && !isRecording && !isConnecting && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAudioSourceMode((m) => (m === "mic" ? "dual" : "mic"))
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
+                    audioSourceMode === "dual"
+                      ? "border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300"
+                      : "border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  {audioSourceMode === "dual" ? (
+                    <Headphones className="w-3.5 h-3.5" />
+                  ) : (
+                    <Mic className="w-3.5 h-3.5" />
+                  )}
+                  {audioSourceMode === "dual" ? "Mic + Tab" : "Mikrofon"}
+                </button>
+              )}
+
+              {!isRecording && !isConnecting && (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={isUploadingAudio}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  {isUploadingAudio ? "Mentranskripsi..." : "Unggah Audio"}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : (
+      <>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
           {!isRecording && !isConnecting ? (
@@ -1611,6 +1800,8 @@ export function VoiceRecorderBar({
           Otomatis pisah pembicara &amp; ringkas saat selesai
         </label>
       </div>
+      </>
+      )}
 
       {/* Auto-Pipeline Progress Banner */}
       {autoPipelineStage !== "idle" && autoPipelineMessage && (

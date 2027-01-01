@@ -82,6 +82,8 @@ import { PWAInstallBanner, PWAInstallButton } from "./components/PWAInstallButto
 import { OfflineIndicator } from "./components/OfflineIndicator";
 import { AnalyticsOverviewPanel } from "./components/AnalyticsOverviewPanel";
 import { DraftRecoveryBanner } from "./components/DraftRecoveryBanner";
+import { QuickRecordMode } from "./components/QuickRecordMode";
+import { formatQuickMeetingTitle } from "./lib/transcriptUtils";
 import type { CapturedAudioPayload } from "./components/RecordingAnalysisPanel";
 import {
   appendDraftAudioChunk,
@@ -114,6 +116,7 @@ const LOCAL_GUEST_NOTES_KEY = "notula_guest_meetings_v1";
 const LOCAL_GUEST_REMINDERS_KEY = "notula_guest_reminders_v1";
 const LOCAL_WAKE_LOCK_KEY = "notula_wake_lock_enabled";
 const LOCAL_PENDING_AI_JOBS_KEY = "notula_pending_ai_jobs_v1";
+const LOCAL_QUICK_MODE_KEY = "notula_quick_mode_v1";
 
 interface PendingAiJob {
   jobId: string;
@@ -213,6 +216,18 @@ export default function App() {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [editingSidebarMeetingId, setEditingSidebarMeetingId] = useState<string | null>(null);
   const [sidebarTitleDraft, setSidebarTitleDraft] = useState("");
+  const [isQuickMode, setIsQuickMode] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    const modeParam = new URLSearchParams(window.location.search).get("mode");
+    if (modeParam === "quick") return true;
+    if (modeParam === "full") return false;
+    return localStorage.getItem(LOCAL_QUICK_MODE_KEY) === "true";
+  });
+  const [quickAutoStartNonce, setQuickAutoStartNonce] = useState(0);
+
+  useEffect(() => {
+    localStorage.setItem(LOCAL_QUICK_MODE_KEY, isQuickMode ? "true" : "false");
+  }, [isQuickMode]);
 
   // Auth & Workspace Token State
   const [user, setUser] = useState<User | null>(null);
@@ -1247,6 +1262,50 @@ export default function App() {
     }
   };
 
+  const handleOpenQuickRecordMode = async (forceNew = false) => {
+    const current = meetingsRef.current.find((m) => m.id === selectedMeetingIdRef.current);
+    const isReusableEmpty =
+      !forceNew &&
+      current &&
+      !current.decryptionError &&
+      current.durationSeconds === 0 &&
+      !current.content.transcript.trim() &&
+      !current.content.summary.trim() &&
+      (!current.content.title.trim() ||
+        current.content.title === "Rapat Baru" ||
+        current.content.title === "Catatan Rapat Pertama Anda");
+
+    if (isReusableEmpty && current) {
+      const updated: MeetingNoteRecord = {
+        ...current,
+        updatedAtIso: new Date().toISOString(),
+        content: {
+          ...current.content,
+          title: formatQuickMeetingTitle(),
+        },
+      };
+      setMeetings((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      setSelectedMeetingId(updated.id);
+      if (user && e2eeKeyRef.current) {
+        void saveMeetingToCloud(updated);
+      }
+    } else {
+      const newNote = createEmptyMeeting(user?.uid ?? "guest", {
+        title: formatQuickMeetingTitle(),
+      });
+      setMeetings((prev) => [newNote, ...prev]);
+      setSelectedMeetingId(newNote.id);
+      if (user && e2eeKeyRef.current) {
+        void saveMeetingToCloud(newNote);
+      }
+    }
+
+    setActiveNav("notes");
+    setMobileSidebarOpen(false);
+    setIsQuickMode(true);
+    setQuickAutoStartNonce((n) => n + 1);
+  };
+
   // Handle PWA Manifest shortcut URLs (?action=new, ?tab=...) once app is ready
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1921,6 +1980,44 @@ export default function App() {
   const activeMeeting =
     meetings.find((m) => m.id === selectedMeetingId) ?? filteredMeetings[0] ?? null;
 
+  if (isQuickMode && (!user || e2eeKey) && activeMeeting) {
+    return (
+      <>
+        <QuickRecordMode
+          meeting={activeMeeting}
+          isDark={isDark}
+          isSummarizing={isSummarizing}
+          autoStartNonce={quickAutoStartNonce}
+          autoSaveAtIso={autoSaveAtById[activeMeeting.id] ?? null}
+          recoveredAudio={recoveredAudioById[activeMeeting.id] ?? null}
+          onToggleTheme={() => setIsDark((d) => !d)}
+          onExitToFullMode={() => {
+            setIsQuickMode(false);
+            setActiveNav("notes");
+          }}
+          onStartNewQuickMeeting={() => void handleOpenQuickRecordMode(true)}
+          onUpdateMeeting={handleUpdateMeeting}
+          onSummarizeAi={handleSummarizeAi}
+          getDriveAccessToken={getWorkspaceAccessToken}
+          onConnectGoogleDrive={handleConnectGoogleDrive}
+          onOpenServerDiagnostics={() => {
+            setIsQuickMode(false);
+            setActiveNav("backup");
+          }}
+          onRequestConfirm={setConfirmRequest}
+          onRecordingStateChange={handleRecordingStateChange}
+          onAutoSaveAudioChunk={handleAutoSaveAudioChunk}
+          onCleanRecordingStop={handleCleanRecordingStop}
+        />
+        <ConfirmDialog
+          request={confirmRequest}
+          onClose={() => setConfirmRequest(null)}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-[#F5F7FC] dark:bg-[#080C18] text-slate-900 dark:text-slate-100 relative overflow-x-hidden">
       {/* Subtle Modern Full-Colour Ambient Aura */}
@@ -1979,12 +2076,21 @@ export default function App() {
           ))}
         </nav>
 
-        {/* Zone 3: 1 Primary Action Button */}
-        <div className="shrink-0">
+        {/* Zone 3: Quick Record Mode + New Meeting CTA */}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => void handleOpenQuickRecordMode(false)}
+            className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 text-xs font-semibold rounded-xl bg-gradient-to-r from-rose-500 to-red-600 text-white hover:brightness-110 transition-all whitespace-nowrap shrink-0 cursor-pointer"
+            title="Buka Mode Ringkas dan langsung mulai merekam"
+          >
+            <Mic className="w-3.5 h-3.5" />
+            <span>Mode Ringkas</span>
+          </button>
           <button
             type="button"
             onClick={() => void handleCreateNewMeeting()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-gradient-to-r from-sky-500 via-blue-600 to-indigo-600 text-white hover:brightness-110 transition-all whitespace-nowrap shrink-0 cursor-pointer"
+            className="hidden sm:inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-gradient-to-r from-sky-500 via-blue-600 to-indigo-600 text-white hover:brightness-110 transition-all whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             Rapat Baru
