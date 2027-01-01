@@ -44,9 +44,19 @@ const dbCacheSettings = {
 };
 
 const customDbId = activeFirebaseConfig.firestoreDatabaseId?.trim();
-export const db = customDbId
-  ? initializeFirestore(app, dbCacheSettings, customDbId)
-  : initializeFirestore(app, dbCacheSettings);
+
+function createResilientFirestore() {
+  try {
+    return customDbId
+      ? initializeFirestore(app, dbCacheSettings, customDbId)
+      : initializeFirestore(app, dbCacheSettings);
+  } catch (err) {
+    console.warn("Firestore persistent cache unavailable, falling back to default:", err);
+    return customDbId ? getFirestore(app, customDbId) : getFirestore(app);
+  }
+}
+
+export const db = createResilientFirestore();
 export const auth = getAuth(app);
 
 export async function testFirebaseCandidateConfig(

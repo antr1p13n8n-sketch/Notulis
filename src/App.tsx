@@ -144,6 +144,52 @@ function getSessionKeyStorageName(uid: string): string {
   return `notula_e2ee_jwk_${uid}`;
 }
 
+function safeGetStorage(key: string): string | null {
+  try {
+    return typeof window !== "undefined" ? window.localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeSetStorage(key: string, value: string): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(key, value);
+    }
+  } catch {
+    // ignore storage quota or privacy-mode errors
+  }
+}
+
+function safeRandomId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // fallback below
+  }
+  return `m_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function isValidMeetingRecord(item: unknown): item is MeetingNoteRecord {
+  if (!item || typeof item !== "object") return false;
+  const rec = item as Partial<MeetingNoteRecord>;
+  return Boolean(
+    typeof rec.id === "string" &&
+      rec.id &&
+      rec.content &&
+      typeof rec.content === "object" &&
+      typeof rec.content.title === "string" &&
+      typeof rec.content.transcript === "string" &&
+      typeof rec.content.summary === "string" &&
+      Array.isArray(rec.content.keyPoints) &&
+      Array.isArray(rec.content.decisions) &&
+      Array.isArray(rec.content.actionItems)
+  );
+}
+
 function createEmptyMeeting(
   ownerId: string,
   overrides?: Partial<MeetingDecryptedContent> & {
@@ -154,7 +200,7 @@ function createEmptyMeeting(
 ): MeetingNoteRecord {
   const nowIso = new Date().toISOString();
   return {
-    id: crypto.randomUUID(),
+    id: safeRandomId(),
     ownerId,
     encryptedPayload: "",
     encryptionIv: "",
@@ -185,9 +231,13 @@ function createEmptyMeeting(
 export default function App() {
   // Theme state (Light / Dark)
   const [isDark, setIsDark] = useState<boolean>(() => {
-    const saved = localStorage.getItem(LOCAL_THEME_KEY);
+    const saved = safeGetStorage(LOCAL_THEME_KEY);
     if (saved) return saved === "dark";
-    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
+    try {
+      return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
+    } catch {
+      return false;
+    }
   });
 
   useEffect(() => {
@@ -197,7 +247,7 @@ export default function App() {
     } else {
       root.classList.remove("dark");
     }
-    localStorage.setItem(LOCAL_THEME_KEY, isDark ? "dark" : "light");
+    safeSetStorage(LOCAL_THEME_KEY, isDark ? "dark" : "light");
   }, [isDark]);
 
   // Navigation & Responsive Sidebar
@@ -221,12 +271,12 @@ export default function App() {
     const modeParam = new URLSearchParams(window.location.search).get("mode");
     if (modeParam === "quick") return true;
     if (modeParam === "full") return false;
-    return localStorage.getItem(LOCAL_QUICK_MODE_KEY) === "true";
+    return safeGetStorage(LOCAL_QUICK_MODE_KEY) === "true";
   });
   const [quickAutoStartNonce, setQuickAutoStartNonce] = useState(0);
 
   useEffect(() => {
-    localStorage.setItem(LOCAL_QUICK_MODE_KEY, isQuickMode ? "true" : "false");
+    safeSetStorage(LOCAL_QUICK_MODE_KEY, isQuickMode ? "true" : "false");
   }, [isQuickMode]);
 
   // Auth & Workspace Token State
@@ -244,13 +294,16 @@ export default function App() {
   // Meetings & Search State
   const [meetings, setMeetings] = useState<MeetingNoteRecord[]>(() => {
     try {
-      const raw = localStorage.getItem(LOCAL_GUEST_NOTES_KEY);
+      const raw = safeGetStorage(LOCAL_GUEST_NOTES_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as MeetingNoteRecord[];
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          const valid = parsed.filter(isValidMeetingRecord);
+          if (valid.length > 0) return valid;
+        }
       }
     } catch {
-      // ignore
+      // ignore corrupted local storage
     }
     return [createEmptyMeeting("guest", { title: "Catatan Rapat Pertama Anda" })];
   });
@@ -293,7 +346,7 @@ export default function App() {
     backgroundSyncSupported: false,
   });
   const [wakeLockEnabled, setWakeLockEnabled] = useState<boolean>(
-    () => localStorage.getItem(LOCAL_WAKE_LOCK_KEY) === "true"
+    () => safeGetStorage(LOCAL_WAKE_LOCK_KEY) === "true"
   );
 
   // Auto-Save Draf Lokal & Crash Recovery State
@@ -331,7 +384,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem(LOCAL_WAKE_LOCK_KEY, wakeLockEnabled ? "true" : "false");
+    safeSetStorage(LOCAL_WAKE_LOCK_KEY, wakeLockEnabled ? "true" : "false");
     if (!wakeLockEnabled) {
       void releaseScreenWakeLock();
       return;

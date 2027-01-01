@@ -294,7 +294,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
     }
   });
 
-  // Smart AI Transcript Refiner & Speaker Turn Formatter using gemini-4-hydrogen
+  // Smart AI Transcript Refiner & Speaker Turn Formatter using gemini-helium (fast minimal thinking)
   app.post("/api/refine-transcript", async (req, res) => {
     try {
       const { transcript, language } = req.body as {
@@ -315,20 +315,19 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
           ? `Pertahankan bahasa asli sesuai kode bahasa "${language}".`
           : "Pertahankan bahasa asli dari transkrip (mendukung campuran bahasa Indonesia/Inggris/dll).";
 
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: `Rapikan transkrip rapat berikut:\n\n${transcript}`,
-        config: {
-          systemInstruction: `Anda adalah editor notulensi profesional. ${langHint} Tugas Anda: perbaiki ejaan, kapitalisasi, tanda baca, hilangkan kata pengisi (filler seperti eee, anu, hmm) tanpa menghilangkan fakta atau makna, dan kelompokkan menjadi giliran bicara/paragraf yang bersih (gunakan label seperti "Pembicara 1:", "Pembicara 2:", atau nama pembicara jika terdengar jelas di konteks). Hanya kembalikan teks transkrip yang sudah rapi tanpa kata pengantar.`,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
+      const interaction = await ai.interactions.create({
+        model: "gemini-helium",
+        input: `Rapikan transkrip rapat berikut:\n\n${transcript}`,
+        system_instruction: `Anda adalah editor notulensi profesional. ${langHint} Tugas Anda: perbaiki ejaan, kapitalisasi, tanda baca, hilangkan kata pengisi (filler seperti eee, anu, hmm) tanpa menghilangkan fakta atau makna, dan kelompokkan menjadi giliran bicara/paragraf yang bersih (gunakan label seperti "Pembicara 1:", "Pembicara 2:", atau nama pembicara jika terdengar jelas di konteks). Hanya kembalikan teks transkrip yang sudah rapi tanpa kata pengantar.`,
+        generation_config: { thinking_level: "minimal" },
+        store: false,
       });
 
       res.json({
-        refinedTranscript: (response.text ?? transcript).trim(),
+        refinedTranscript: (interaction.output_text ?? transcript).trim(),
       });
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Gagal merapikan transkrip AI.";
+      const message = formatGeminiError(err, "Gagal merapikan transkrip AI.");
       console.error("[/api/refine-transcript] Error:", message);
       res.status(500).json({ error: message });
     }
@@ -961,7 +960,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
 - headline: 1 kalimat pendek inti pembicaraan saat ini.
 - bullets: 2 sampai 4 poin penting terbaru (fakta/keputusan sementara).
 - openQuestion: 1 hal yang masih terbuka atau perlu diperjelas (kosongkan string "" jika tidak ada).`,
-        generation_config: { thinking_level: "low" },
+        generation_config: { thinking_level: "minimal" },
         store: false,
         response_format: {
           type: "text",
@@ -988,8 +987,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): Express {
         openQuestion: String(parsed.openQuestion || ""),
       });
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : "Gagal memperbarui ringkasan sementara AI.";
+      const message = formatGeminiError(err, "Gagal memperbarui ringkasan sementara AI.");
       console.error("[/api/live-mini-summary] Error:", message);
       res.status(500).json({ error: message });
     }
